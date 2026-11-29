@@ -34,3 +34,4 @@ oh-package-lock.json5
 *.png
 !**/resources/**/*.png
 dbg_layout.json
+dbg_*.json
