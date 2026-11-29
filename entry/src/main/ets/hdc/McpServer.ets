@@ -245,7 +245,7 @@ class Conn {
   }
 }
 
-class ToolOut {
+export class ToolOut {
   text: string = '';
   imageB64: string = '';
   isError: boolean = false;
@@ -362,6 +362,21 @@ export class McpServer {
 
   toolCount(): number {
     return TOOLS.length;
+  }
+
+  /** OpenAI / DeepSeek `tools` 参数（JSON 数组字符串），供 AI Agent 直接使用 */
+  toolsJsonForLlm(): string {
+    const parts: string[] = [];
+    for (const t of TOOLS) {
+      parts.push('{"type":"function","function":{"name":' + jsonStr(t.name) + ',"description":' + jsonStr(t.desc) +
+        ',"parameters":' + t.schema + '}}');
+    }
+    return '[' + parts.join(',') + ']';
+  }
+
+  /** 供 AI Agent 直接调用工具（与 MCP tools/call 同一实现） */
+  async callToolPublic(name: string, args: JsonVal | null): Promise<ToolOut> {
+    return this.callTool(name, args);
   }
 
   /** 按分组列出工具（MCP 页展示用） */

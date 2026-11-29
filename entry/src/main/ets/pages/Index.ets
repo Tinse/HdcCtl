@@ -7,10 +7,24 @@ import { HdcClient, HdcState, errText } from '../hdc/HdcClient';
 import { Device, ForegroundApp, ScreenShot, UiNode } from '../hdc/Device';
 import { HdcAuth } from '../hdc/HdcAuth';
 import { McpServer } from '../hdc/McpServer';
+import { AI_DEFAULT_BASE, AI_MODELS, AiAgent, AiEvent, modelSupportsVision } from '../hdc/AiAgent';
 import { execScriptLine } from '../hdc/Script';
 import { JT_ARR, JT_OBJ, JsonParser, JsonVal } from '../hdc/Json';
 
 const MAX_LOG: number = 400;
+
+/** AI 聊天列表项（user / assistant / tool） */
+class ChatItem {
+  kind: string = 'assistant';
+  text: string = '';
+  thinking: string = '';
+  name: string = '';
+  args: string = '';
+  result: string = '';
+  isError: boolean = false;
+  streaming: boolean = false;
+}
+
 const SAMPLE_SCRIPT: string = '# 每行一条指令：tap/long/double/swipe/back/home/delay/text/start/kill/screen/shell\n' +
   '# 打开计算器并计算 1+2=（坐标按 1316×2832 实机计算器按键中心）\n' +
   'start com.huawei.hmos.calculator CalculatorAbility\n' +
@@ -69,10 +83,22 @@ struct Index {
   @State mcpCalls: string[] = [];
   @State mcpToolCount: number = 0;
   @State mcpTools: string[] = [];
+  @State aiItems: ChatItem[] = [];
+  @State aiInput: string = '';
+  @State aiRunning: boolean = false;
+  @State aiModelIdx: number = 0;
+  @State aiKey: string = '';
+  @State aiBase: string = AI_DEFAULT_BASE;
+  @State aiStatus: string = '';
+  @State aiShowCfg: boolean = false;
+  @State aiKeySet: boolean = false;
   private ctx: common.UIAbilityContext | null = null;
   private client: HdcClient = new HdcClient();
   private dev: Device = new Device(this.client);
   private mcp: McpServer | null = null;
+  private agent: AiAgent | null = null;
+  private aiScor: Scroller = new Scroller();
+  private aiModelOptions: SelectOption[] = [{ value: AI_MODELS[0] }, { value: AI_MODELS[1] }];
   private stopFlag: boolean = false;
   private downX: number = 0;
   private downY: number = 0;
@@ -105,9 +131,13 @@ struct Index {
     this.client.setHostName('HdcCtl');
     this.log('HdcCtl 就绪。原理：本机 TCP 连接 hdcd（无线调试端口），完成 hdc 握手+RSA 签名鉴权后执行 uitest 指令。');
     this.initMcp();
+    this.initAi();
   }
 
   aboutToDisappear(): void {
+    if (this.agent !== null) {
+      this.agent.abort();
+    }
     this.client.disconnect().catch((_e: Error) => {
     });
     if (this.mcp !== null && this.mcp.running) {
@@ -426,6 +456,211 @@ struct Index {
     }
     this.mcp.setToken(this.mcpCode);
     this.refreshMcpState();
+  }
+
+  // ===== AI 聊天（DeepSeek 官方 API + 本机 MCP 工具） =====
+  private initAi(): void {
+    if (this.mcp === null || this.agent !== null) {
+      return;
+    }
+    this.agent = new AiAgent(this.mcp);
+    try {
+      const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
+      const k: preferences.ValueType = p.getSync('dsKey', '');
+      const b: preferences.ValueType = p.getSync('dsBase', AI_DEFAULT_BASE);
+      const m: preferences.ValueType = p.getSync('dsModel', AI_MODELS[0]);
+      if (typeof k === 'string') {
+        this.aiKey = k;
+      }
+      if (typeof b === 'string' && b.length > 0) {
+        this.aiBase = b;
+      }
+      if (typeof m === 'string') {
+        const i: number = AI_MODELS.indexOf(m);
+        this.aiModelIdx = i >= 0 ? i : 0;
+      }
+    } catch (e) {
+      this.log('AI 配置读取失败: ' + errText(e));
+    }
+    this.applyAiCfg(false);
+    this.agent.listener = (ev: AiEvent): void => {
+      this.onAiEvent(ev);
+    };
+    this.aiShowCfg = this.aiKey.length === 0;
+  }
+
+  /** 把界面上的配置写入 agent；save=true 时持久化 */
+  private applyAiCfg(save: boolean): void {
+    if (this.agent === null) {
+      return;
+    }
+    const key: string = this.aiKey.trim();
+    const base: string = this.aiBase.trim().length > 0 ? this.aiBase.trim() : AI_DEFAULT_BASE;
+    this.agent.cfg.apiKey = key;
+    this.agent.cfg.baseUrl = base;
+    this.agent.cfg.model = AI_MODELS[this.aiModelIdx];
+    this.aiKeySet = key.length > 0;
+    this.aiStatus = this.aiKeySet
+      ? ('就绪 · ' + this.agent.cfg.model + (modelSupportsVision(this.agent.cfg.model) ? ' · 可看图' : ' · 仅文字'))
+      : '未配置 API Key（点右上角「API 配置」）';
+    if (save && this.ctx !== null) {
+      try {
+        const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
+        p.putSync('dsKey', key);
+        p.putSync('dsBase', base);
+        p.putSync('dsModel', this.agent.cfg.model);
+        p.flush();
+        this.log('AI 配置已保存：' + this.agent.cfg.model + ' @ ' + base);
+      } catch (e) {
+        this.log('AI 配置保存失败: ' + errText(e));
+      }
+    }
+  }
+
+  private aiScroll(): void {
+    try {
+      this.aiScor.scrollEdge(Edge.Bottom);
+    } catch (e) {
+      // 列表未挂载时忽略
+    }
+  }
+
+  private onAiEvent(ev: AiEvent): void {
+    if (ev.kind === 'status') {
+      this.aiStatus = ev.text;
+      return;
+    }
+    const items: ChatItem[] = this.aiItems.slice();
+    const last: ChatItem | undefined = items.length > 0 ? items[items.length - 1] : undefined;
+    if (ev.kind === 'thinking' || ev.kind === 'text') {
+      let a: ChatItem | undefined = (last !== undefined && last.kind === 'assistant') ? last : undefined;
+      if (a === undefined) {
+        a = new ChatItem();
+        a.kind = 'assistant';
+        a.streaming = true;
+        items.push(a);
+      }
+      if (ev.kind === 'thinking') {
+        a.thinking += ev.thinking;
+      } else {
+        a.text += ev.text;
+      }
+      this.aiItems = items;
+      this.aiScroll();
+      return;
+    }
+    if (ev.kind === 'tool_start') {
+      const t: ChatItem = new ChatItem();
+      t.kind = 'tool';
+      t.name = ev.name;
+      t.args = ev.args;
+      t.streaming = true;
+      items.push(t);
+      this.aiItems = items;
+      this.aiStatus = '执行工具 ' + ev.name + ' …';
+      this.aiScroll();
+      return;
+    }
+    if (ev.kind === 'tool_end') {
+      for (let i: number = items.length - 1; i >= 0; i--) {
+        if (items[i].kind === 'tool' && items[i].streaming) {
+          items[i].result = ev.result;
+          items[i].isError = ev.isError;
+          items[i].streaming = false;
+          break;
+        }
+      }
+      this.aiItems = items;
+      this.aiScroll();
+      return;
+    }
+    if (ev.kind === 'done') {
+      if (last !== undefined && last.kind === 'assistant') {
+        last.streaming = false;
+      }
+      this.aiItems = items;
+      this.aiRunning = false;
+      this.aiStatus = ev.text === '已停止' ? '已停止' : ('完成 · ' + ev.steps + ' 步 · ' + (ev.costMs / 1000).toFixed(1) + 's');
+      this.log('[AI] ' + this.aiStatus);
+      return;
+    }
+    if (ev.kind === 'error') {
+      if (last !== undefined && last.kind === 'assistant') {
+        last.streaming = false;
+        if (last.text.length === 0) {
+          last.text = '⚠ ' + ev.text;
+        }
+      } else {
+        const e2: ChatItem = new ChatItem();
+        e2.kind = 'assistant';
+        e2.text = '⚠ ' + ev.text;
+        items.push(e2);
+      }
+      this.aiItems = items;
+      this.aiRunning = false;
+      this.aiStatus = '出错: ' + ev.text;
+      this.log('[AI] 出错: ' + ev.text);
+      this.aiScroll();
+    }
+  }
+
+  private aiSend(): void {
+    if (this.agent === null) {
+      return;
+    }
+    if (this.aiRunning) {
+      this.agent.abort();
+      this.aiStatus = '正在停止…';
+      return;
+    }
+    const text: string = this.aiInput.trim();
+    if (text.length === 0) {
+      return;
+    }
+    if (!this.aiKeySet) {
+      this.aiShowCfg = true;
+      this.aiStatus = '请先填写 DeepSeek API Key';
+      return;
+    }
+    const self = this;
+    const u: ChatItem = new ChatItem();
+    u.kind = 'user';
+    u.text = text;
+    this.aiItems = this.aiItems.concat([u]);
+    this.aiInput = '';
+    this.aiRunning = true;
+    this.aiStatus = '思考中…';
+    this.aiScroll();
+    const ag: AiAgent = this.agent;
+    this.ensureHdcConnected().then((ok: boolean) => {
+      if (!ok) {
+        self.log('[AI] hdc 未连接，工具调用将失败（仍可纯聊天）');
+      }
+      return ag.send(text);
+    }).catch((e: Error) => {
+      self.aiRunning = false;
+      self.aiStatus = '出错: ' + errText(e);
+      self.log('[AI] ' + self.aiStatus);
+    });
+  }
+
+  private aiNewChat(): void {
+    if (this.agent !== null) {
+      this.agent.abort();
+      this.agent.clear();
+    }
+    this.aiItems = [];
+    this.aiRunning = false;
+    this.applyAiCfg(false);
+  }
+
+  /** 快捷指令：填入并直接发送 */
+  private aiQuick(t: string): void {
+    if (this.aiRunning) {
+      return;
+    }
+    this.aiInput = t;
+    this.aiSend();
   }
 
   private genCode(): string {
@@ -1066,6 +1301,180 @@ struct Index {
     .height('100%')
   }
 
+  // ===== AI 聊天页 =====
+  @Builder
+  AiTab() {
+    Column({ space: 8 }) {
+      // 顶栏：模型 / 配置 / 新对话
+      Row({ space: 8 }) {
+        Text('AI').fontSize(15).fontWeight(FontWeight.Bold).fontColor('#FFFFFF')
+        Select(this.aiModelOptions)
+          .selected(this.aiModelIdx)
+          .value(AI_MODELS[this.aiModelIdx])
+          .font({ size: 12 })
+          .fontColor('#E0E0E0')
+          .backgroundColor('#1E2630')
+          .selectedOptionBgColor('#2E8BFC')
+          .selectedOptionFontColor('#FFFFFF')
+          .optionFontColor('#E0E0E0')
+          .optionBgColor('#1E2630')
+          .onSelect((index: number) => {
+            this.aiModelIdx = index;
+            this.applyAiCfg(true);
+          })
+        Blank()
+        Text(this.aiShowCfg ? '收起配置' : 'API 配置')
+          .fontSize(12).fontColor('#4FC3F7').padding({ left: 8, right: 8, top: 6, bottom: 6 })
+          .backgroundColor('#1E2630').borderRadius(8)
+          .onClick(() => {
+            this.aiShowCfg = !this.aiShowCfg;
+          })
+        this.Btn('新对话', () => {
+          this.aiNewChat();
+        }, '#455A64')
+      }
+      .width('100%')
+
+      if (this.aiShowCfg) {
+        Column({ space: 6 }) {
+          TextInput({ text: this.aiKey, placeholder: 'DeepSeek API Key（sk-…）' })
+            .type(InputType.Password)
+            .fontSize(13).height(38).backgroundColor('#1A1D23').fontColor('#FFFFFF')
+            .onChange((v: string) => {
+              this.aiKey = v;
+            })
+          TextInput({ text: this.aiBase, placeholder: 'API Base URL' })
+            .fontSize(13).height(38).backgroundColor('#1A1D23').fontColor('#FFFFFF')
+            .onChange((v: string) => {
+              this.aiBase = v;
+            })
+          Row({ space: 8 }) {
+            this.Btn('保存配置', () => {
+              this.applyAiCfg(true);
+            }, '#2E8BFC')
+            Text(this.aiKeySet ? '✓ Key 已配置' : '尚未配置 Key')
+              .fontSize(11).fontColor(this.aiKeySet ? '#4CD964' : '#FF9800')
+            Blank()
+            Text('工具：MCP ' + this.mcpToolCount + ' 个')
+              .fontSize(11).fontColor('#78909C')
+          }
+          .width('100%')
+        }
+        .width('100%').padding(10).backgroundColor('#161B22').borderRadius(10)
+      }
+
+      Text(this.aiStatus)
+        .fontSize(11).fontColor('#90A4AE').maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      // 消息列表
+      List({ scroller: this.aiScor, space: 6 }) {
+        if (this.aiItems.length === 0) {
+          ListItem() {
+            Column({ space: 6 }) {
+              Text('直接对我说，我会用本机 MCP 工具操作这台手机：')
+                .fontSize(12).fontColor('#BDBDBD')
+              Text('• 看看屏幕上是什么\n• 当前前台是什么应用？帮我回到桌面\n• 打开计算器，算 123×456\n• 列出 /data/local/tmp 下的文件\n• 把屏幕亮度调到最低（先确认）')
+                .fontSize(12).fontColor('#78909C').lineHeight(18)
+              Row({ space: 6 }) {
+                ForEach(['看看屏幕上是什么', '当前前台应用', '回到桌面', '打开计算器'], (q: string) => {
+                  Text(q)
+                    .fontSize(11).fontColor('#4FC3F7')
+                    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                    .backgroundColor('#1E2630').borderRadius(14)
+                    .onClick(() => {
+                      this.aiQuick(q);
+                    })
+                }, (q: string) => q)
+              }
+            }
+            .width('100%').padding(12).backgroundColor('#1A1D23').borderRadius(12)
+            .alignItems(HorizontalAlign.Start)
+          }
+        }
+        ForEach(this.aiItems, (item: ChatItem, idx: number) => {
+          ListItem() {
+            if (item.kind === 'user') {
+              Row() {
+                Text(item.text)
+                  .fontSize(14).fontColor('#FFFFFF').padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                  .backgroundColor('#2E8BFC').borderRadius(14).maxLines(30)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .width('100%').justifyContent(FlexAlign.End)
+            } else if (item.kind === 'assistant') {
+              Column({ space: 4 }) {
+                if (item.thinking.length > 0) {
+                  Text('💭 ' + item.thinking)
+                    .fontSize(11).fontColor('#8D9DB6').maxLines(6)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                Text(item.text.length > 0 ? item.text : (item.streaming ? '…' : ''))
+                  .fontSize(14).fontColor('#E8E8E8').width('100%')
+                if (item.streaming) {
+                  Text('▍').fontSize(14).fontColor('#4FC3F7')
+                }
+              }
+              .width('100%').padding(10).backgroundColor('#1E2630').borderRadius(12)
+              .alignItems(HorizontalAlign.Start)
+            } else {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text((item.isError ? '✗ ' : '✓ ') + item.name)
+                    .fontSize(12).fontColor(item.isError ? '#FF8A80' : '#4FC3F7').fontWeight(FontWeight.Medium)
+                  Text(item.streaming ? '执行中…' : '')
+                    .fontSize(11).fontColor('#FFB74D')
+                }
+                if (item.args.length > 0 && item.args !== '{}') {
+                  Text(item.args)
+                    .fontSize(10).fontColor('#78909C').fontFamily('monospace').maxLines(3)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                if (item.result.length > 0) {
+                  Text(item.result)
+                    .fontSize(11).fontColor('#B0BEC5').fontFamily('monospace').maxLines(8)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }
+              .width('100%').padding(10).backgroundColor('#161B22').borderRadius(10)
+              .border({ width: 0.5, color: '#263238' })
+              .alignItems(HorizontalAlign.Start)
+            }
+          }
+        }, (item: ChatItem, idx: number) => {
+          return idx.toString() + '_' + item.kind + '_' + item.text.length + '_' + item.thinking.length + '_' +
+            item.result.length + '_' + (item.streaming ? 's' : 'd') + (item.isError ? 'e' : '')
+        })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
+      .backgroundColor('#121418')
+
+      // 输入区
+      Row({ space: 8 }) {
+        TextArea({ text: this.aiInput, placeholder: '对我说，我可以直接操作这台手机…' })
+          .fontSize(14).backgroundColor('#1A1D23').fontColor('#FFFFFF').borderRadius(10)
+          .height(72).layoutWeight(1)
+          .onChange((v: string) => {
+            this.aiInput = v;
+          })
+        Button(this.aiRunning ? '停止' : '发送')
+          .fontSize(14).fontWeight(FontWeight.Medium)
+          .height(44).backgroundColor(this.aiRunning ? '#FF5252' : '#2E8BFC')
+          .onClick(() => {
+            this.aiSend();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Bottom)
+    }
+    .width('100%')
+    .height('100%')
+    .padding(12)
+  }
+
   build() {
     Column() {
       // 顶部：连接栏
@@ -1120,6 +1529,11 @@ struct Index {
           this.McpTab()
         }
         .tabBar('MCP')
+
+        TabContent() {
+          this.AiTab()
+        }
+        .tabBar('AI')
 
         TabContent() {
           this.LogTab()

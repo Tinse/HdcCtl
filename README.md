@@ -27,6 +27,13 @@
   实机已知限制（系统权限）：`param set` 对 shell 用户失败（errNum 1001，故不提供 set_param）；`hilog -x` 不能与 `-z` 组合
   （改为 `-x` + 过滤后本地取尾部）；剪贴板读取受系统隐私策略限制（`clipboard_get` 为尽力而为）；未提供 reboot（会杀掉 MCP 自身）。
 - 日志页：状态、流量统计（同时输出到 hilog，tag `JSAPP`，可用 `hdc shell hilog | grep HdcCtl` 看）
+- **AI 页（复刻“大圣自动点击器 / 大圣 DSH”的 AI 聊天）：手机内直连 DeepSeek 官方 API**（`https://api.deepseek.com/chat/completions`，
+  SSE 流式，模型 `deepseek-flash`（可看图）/ `deepseek-v4-pro`），把上面 37 个 MCP 工具以 OpenAI `tools`（function calling）交给模型：
+  模型决定调用 → 本机执行 → 结果回传 → 继续，直到给出最终回复（≤15 步）。不嵌 Node/DSH 运行时，纯 ArkTS。
+  - 聊天流：思考过程（reasoning_content）灰字、回复正文、工具卡片（名称 / 参数 / 结果）
+  - 截图直接作为 `image_url` 回传给 flash 模型（默认缩放 0.5 省 token；仅保留最近 2 张）
+  - API Key / Base URL / 模型持久化在本机 Preferences；「新对话」清空上下文；「停止」中断请求
+  - 操作规则内置 system prompt：先看屏再动手、优先 tap_text、操作后确认、破坏性操作先确认、中文回复
 - 关于页：公钥指纹、重置密钥
 
 ## MCP 接入示例
@@ -64,8 +71,9 @@ HdcCtl/
 │  ├─ hdc/Device.ets               截屏(uiTest screenCap+base64)、uiInput、dumpLayout、aa/bm、前台应用解析
 │  ├─ hdc/Script.ets               步骤脚本执行器（屏幕页/脚本页/MCP 共用）
 │  ├─ hdc/McpServer.ets            内置 MCP Server：TCP 监听 + 最小 HTTP/1.1 + JSON-RPC 2.0 + 37 个工具（覆盖 hdc 全功能面）+ 长时任务保活
+│  ├─ hdc/AiAgent.ets              AI 聊天智能体：DeepSeek SSE 流式客户端 + tool-call 循环 + 历史裁剪/截图保留策略（参考 swai LlmClient）
 │  ├─ hdc/Json.ets                 轻量 JSON 解析（解析 dumpLayout / JSON-RPC）
-│  └─ pages/Index.ets              UI（屏幕 / 脚本 / MCP / 日志 / 关于）
+│  └─ pages/Index.ets              UI（屏幕 / 脚本 / MCP / AI / 日志 / 关于）
 ├─ signing/                        hdcctl.p12(口令 HdcCtl123456) / hdcctl.csr / hdcctl_debug.cer / hdcctl_debug_profile.p7b
 ├─ build.ps1                       构建 / 签名 / 安装一键脚本
 ├─ phone.ps1                       实机辅助：截图、控件树、点击、输入、按键、hilog
@@ -116,4 +124,9 @@ AGC 侧材料（已创建）：应用 `HdcCtl`（com.gtc.hdcctl，APP ID 6917623
 - https://gitee.com/openharmony/developtools_hdc （官方实现，协议依据）
 - https://github.com/w1663/hdc-js （纯 JS 的线协议实现，帧解析思路）
 - https://modelcontextprotocol.io/specification/2025-06-18/basic/transports （MCP Streamable HTTP 传输规范）
-- 调研结论：鸿蒙生态暂无“App 内实现 hdc 客户端 / 内置 MCP Server”的开源项目，本工程均为自研
+- https://github.com/shuwei-ai/swai （HarmonyOS NEXT 个人智能体：ArkUI + 进程内 DSH 运行时 + NDK ShellBridge；其 `agent/LlmClient.ets` 的
+  SSE 解析 / reasoning_content / tool_calls 增量拼接 / 消息消毒思路被 `hdc/AiAgent.ets` 借鉴，本工程改为纯 ArkTS 直连 DeepSeek，不嵌 Node）
+- https://api-docs.deepseek.com/ （DeepSeek 官方 API：chat/completions、function calling、图片输入 image_url）
+- 调研结论：鸿蒙生态暂无“App 内实现 hdc 客户端 / 内置 MCP Server”的开源项目，本工程均为自研；端侧跑 dsh 级 harness 的开源实现
+  （deepseek-harness-desktop 的 dsh-desktop-ark、@ohos-ports/deepseek-ai-dsh、dsh-desktop-tauriapp 的 harmony 壳）均需嵌入 Node（HAP ≈88MB），
+  本工程用纯 ArkTS 实现等价的“LLM + 工具调用”闭环
