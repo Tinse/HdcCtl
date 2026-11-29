@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HdcCtl 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "通过 hdc 无线调试通道截屏与操控本机"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "HdcCtl"
+    }
+  ]
+}

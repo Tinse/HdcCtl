@@ -1,0 +1,36 @@
+# Build outputs
+/build/
+/entry/build/
+**/build/
+*.hap
+*.hsp
+*.app
+*.log
+
+# Hvigor / DevEco caches
+/.hvigor/
+/.idea/
+/.preview/
+**/.hvigor/
+**/.preview/
+oh_modules/
+**/oh_modules/
+local.properties
+oh-package-lock.json5
+
+# Signing material (never commit; see README)
+/signing/*
+!/signing/README.md
+*.p12
+*.csr
+*.cer
+*.p7b
+*.keystore
+
+# Debug artifacts
+/shots/
+*.jpeg
+*.jpg
+*.png
+!**/resources/**/*.png
+dbg_layout.json
