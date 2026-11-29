@@ -67,6 +67,8 @@ struct Index {
   @State mcpUrl: string = '';
   @State mcpStats: string = '';
   @State mcpCalls: string[] = [];
+  @State mcpToolCount: number = 0;
+  @State mcpTools: string[] = [];
   private ctx: common.UIAbilityContext | null = null;
   private client: HdcClient = new HdcClient();
   private dev: Device = new Device(this.client);
@@ -439,6 +441,8 @@ struct Index {
     this.mcpStats = '请求 ' + this.mcp.reqCount + ' · 工具调用 ' + this.mcp.callCount +
       (this.mcp.running ? (' · 后台保活 ' + (this.mcp.bgRunning ? '开' : '关')) : '');
     this.mcpCalls = this.mcp.lastCalls.slice();
+    this.mcpToolCount = this.mcp.toolCount();
+    this.mcpTools = this.mcp.toolSummaries();
   }
 
   private async ensureHdcConnected(): Promise<boolean> {
@@ -972,12 +976,15 @@ struct Index {
         } else {
           Text('未启动。点“启动服务”后，电脑端按上面三种方式之一接入。')
             .fontSize(11).fontColor('#757575').width('100%')
-          this.SectionTitle('可用工具（16 个）')
-          Text('screenshot 截屏 · get_ui_tree 控件树 · device_info 设备信息 · tap 点击 · long_press 长按 · ' +
-            'double_tap 双击 · swipe 滑动 · press_key 按键(Back/Home) · input_text 输入文本 · list_apps 应用列表 · ' +
-            'launch_app 启动 · stop_app 停止 · current_app 前台应用 · run_script 步骤脚本 · wait 等待 · shell 命令')
-            .fontSize(10).fontColor('#9E9E9E').width('100%')
         }
+        this.SectionTitle('可用工具（' + this.mcpToolCount + ' 个，覆盖 hdc 文件/应用/日志/参数/电源/UI/脚本）')
+        ForEach(this.mcpTools, (line: string) => {
+          if (line.startsWith('【')) {
+            Text(line).fontSize(11).fontColor('#4FC3F7').width('100%').margin({ top: 6 })
+          } else {
+            Text(line).fontSize(10).fontColor('#9E9E9E').width('100%')
+          }
+        }, (line: string, idx: number) => idx.toString() + '_' + line)
       }
       .padding(12)
       .width('100%')

@@ -134,6 +134,8 @@ if (-not $script:code) { Write-Output "无法读取配对码，终止"; exit 1 }
 Write-Output "== 3. 手机本机自测 =="
 if (Tap-Control 'Button' '本机自测') { Start-Sleep -Seconds 6 }
 Expect-Log 'MCP 自测: HTTP 200 server=HdcCtl tools=\d+' '本机自测(initialize/tools/list/device_info)'
+Tap-Control 'Text' 'MCP' | Out-Null   # Expect-Log 停在日志页，切回 MCP 页
+Start-Sleep -Milliseconds 800
 
 Write-Output "== 4. 电脑端协议测试 =="
 $h0 = @{ Authorization = 'Bearer 000000' }
@@ -141,7 +143,7 @@ $r = Invoke-WebRequest -Uri "http://${Phone}:${McpPort}/health" -Headers $h0 -Sk
 Check ($r.StatusCode -eq 401) '错误配对码 → 401' "HTTP $($r.StatusCode)"
 $r = Invoke-WebRequest -Uri "http://${Phone}:${McpPort}/health?token=$script:code" -SkipHttpErrorCheck -TimeoutSec 20
 $j = $r.Content | ConvertFrom-Json
-Check ($r.StatusCode -eq 200 -and $j.ok -and $j.tools -eq 16) 'GET /health?token= → ok' "ip=$($j.ip) url=$($j.url) bg=$($j.background)"
+Check ($r.StatusCode -eq 200 -and $j.ok -and $j.tools -ge 30) 'GET /health?token= → ok' "ip=$($j.ip) url=$($j.url) bg=$($j.background) tools=$($j.tools)"
 $r = Invoke-WebRequest -Uri "http://${Phone}:${McpPort}/" -SkipHttpErrorCheck -TimeoutSec 20
 Check ($r.StatusCode -eq 200 -and $r.Content -match 'HdcCtl MCP Server' -and -not ($r.Content -match $script:code)) 'GET / 首页不泄露配对码' "HTTP $($r.StatusCode)"
 
@@ -151,7 +153,11 @@ $hdr = Mcp-Post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 Check ($hdr.StatusCode -eq 202) 'notifications/initialized → 202' "HTTP $($hdr.StatusCode)"
 $tl = Rpc 'tools/list' $null 2
 $names = @($tl.result.tools | ForEach-Object { $_.name })
-Check ($names.Count -eq 16) 'tools/list 16 个工具' ($names -join ',')
+Check ($names.Count -eq $j.tools -and $names.Count -ge 30) "tools/list $(
+$names.Count) 个工具（与 /health 一致）" ($names -join ',')
+$want = @('hilog','get_param','list_processes','wake_up','lock_screen','screen_timeout','drag','fling','tap_text','wait_for_text','clipboard_set','clipboard_get','app_info','clear_app_data','install_app','uninstall_app','list_dir','read_file','write_file','delete_file','file_stat','current_app','run_script','shell')
+$missing = @($want | Where-Object { $names -notcontains $_ })
+Check ($missing.Count -eq 0) 'hdc 全功能面工具齐全' $(if ($missing) { "缺: $($missing -join ',')" } else { '22/22' })
 $ping = Rpc 'ping' $null 3
 Check ($null -ne $ping.result) 'ping' ''
 
@@ -178,6 +184,60 @@ $tree = Call 'get_ui_tree' @{ filter = 'MCP' }
 $tt = Text-Of $tree
 Check ($tt -match '\d+ 个节点' -and $tt -match 'c=\(\d+,\d+\)') 'get_ui_tree filter=MCP' (($tt -split "`n")[0..2] -join ' | ')
 
+Write-Output "== 5b. hdc 全功能面：日志/参数/进程/电源 =="
+$hl = Call 'hilog' @{ lines = 30; level = 'E'; type = 'app' }
+Check ((Text-Of $hl) -notmatch '失败' -and (Text-Of $hl) -notmatch 'CODE: -31') 'hilog -x -L E（不与 -z 组合）' ((Text-Of $hl) -split "`n" | Select-Object -First 1)
+$gp = Call 'get_param' @{ name = 'const.product.software.version' }
+Check ((Text-Of $gp) -match '\d+\.\d+\.\d+') 'get_param const.product.software.version' (Text-Of $gp).Trim()
+$lp = Call 'list_processes' @{ filter = 'hdcd' }
+Check ((Text-Of $lp) -match 'hdcd') 'list_processes filter=hdcd' ((Text-Of $lp) -split "`n")[1]
+$wk = Call 'wake_up' @{}
+Check ((Text-Of $wk) -notmatch '失败') 'wake_up' (Text-Of $wk)
+$st = Call 'screen_timeout' @{ action = 'set'; ms = 600000 }
+Check ((Text-Of $st) -notmatch '失败') 'screen_timeout set 600000' (Text-Of $st)
+$st2 = Call 'screen_timeout' @{ action = 'restore' }
+Check ((Text-Of $st2) -notmatch '失败') 'screen_timeout restore' (Text-Of $st2)
+
+Write-Output "== 5c. UI 补充：文本定位 / 拖拽 / 甩动 / 剪贴板 =="
+$wt = Call 'wait_for_text' @{ text = ':8899/mcp'; timeout_ms = 5000 }
+Check ((Text-Of $wt) -match '出现 ":8899/mcp"' -and (Text-Of $wt) -match 'c=\(\d+,\d+\)') 'wait_for_text 端点 URL' (Text-Of $wt)
+$tt2 = Call 'tap_text' @{ text = '日志'; exact = $true }
+Check ((Text-Of $tt2) -match 'tap_text "日志" at \(\d+,\d+\) OK') 'tap_text 日志（切到日志页）' (Text-Of $tt2)
+Start-Sleep -Milliseconds 600
+$tt3 = Call 'tap_text' @{ text = 'MCP'; exact = $true }
+Check ((Text-Of $tt3) -match 'OK') 'tap_text MCP（切回 MCP 页）' (Text-Of $tt3)
+Start-Sleep -Milliseconds 600
+$nf = Call 'tap_text' @{ text = '绝不存在的文本XYZ' }
+Check ($nf.isError -eq $true -and (Text-Of $nf) -match '未找到文本') 'tap_text 不存在文本 → isError' ((Text-Of $nf).Substring(0, 50))
+$dr = Call 'drag' @{ x1 = 660; y1 = 2000; x2 = 660; y2 = 1500; velocity = 800 }
+Check ((Text-Of $dr) -match 'drag .* OK') 'drag' (Text-Of $dr)
+$fl = Call 'fling' @{ direction = 3; velocity = 2000 }
+Check ((Text-Of $fl) -match 'fling direction=3 OK') 'fling direction=3' (Text-Of $fl)
+$cs = Call 'clipboard_set' @{ text = "hello-hdcctl-$([int](Get-Random -Minimum 1000 -Maximum 9999))" }
+Check ((Text-Of $cs) -match 'clipboard set') 'clipboard_set' (Text-Of $cs)
+$cg = Call 'clipboard_get' @{}
+Check (((Text-Of $cg) -match '^hello-hdcctl-\d{4}$') -or ((Text-Of $cg) -match '剪贴板为空')) 'clipboard_get（回读或系统隐私策略提示）' (Text-Of $cg)
+
+Write-Output "== 5d. 应用管理 / 文件 =="
+$ai = Call 'app_info' @{ bundle = 'com.huawei.hmos.calculator' }
+Check ((Text-Of $ai) -match 'versionName' -and (Text-Of $ai) -match 'mainElementName') 'app_info 计算器' (((Text-Of $ai) -split "`n" | Select-Object -First 3) -join ' | ')
+$cd = Call 'clear_app_data' @{ bundle = 'com.huawei.hmos.calculator'; cache_only = $true }
+Check ((Text-Of $cd) -notmatch '失败') 'clear_app_data cache_only 计算器' (Text-Of $cd)
+$ua = Call 'uninstall_app' @{ bundle = 'com.nonexist.hdcctl.test' }
+Check ((Text-Of $ua) -match '9568386') 'uninstall_app 不存在包 → bm 返回 9568386' ((Text-Of $ua) -split "`n" | Select-Object -Last 1)
+$ld = Call 'list_dir' @{ path = '/data/local/tmp' }
+Check ((Text-Of $ld) -match 'total \d+') 'list_dir /data/local/tmp' ((Text-Of $ld) -split "`n")[0]
+$wf = Call 'write_file' @{ path = '/data/local/tmp/hdcctl_mcp_test.txt'; content = "你好 hdc`nline2 中文 ✓" }
+Check ((Text-Of $wf) -match 'hdcctl_mcp_test\.txt' -and (Text-Of $wf) -notmatch '失败') 'write_file(base64 落盘)' (Text-Of $wf)
+$rf = Call 'read_file' @{ path = '/data/local/tmp/hdcctl_mcp_test.txt' }
+Check ((Text-Of $rf) -eq "你好 hdc`nline2 中文 ✓") 'read_file 内容一致' (Text-Of $rf)
+$fs = Call 'file_stat' @{ path = '/data/local/tmp/hdcctl_mcp_test.txt' }
+Check ((Text-Of $fs) -match '^-rw') 'file_stat' (Text-Of $fs)
+$dl = Call 'delete_file' @{ path = '/data/local/tmp/hdcctl_mcp_test.txt' }
+Check ((Text-Of $dl) -match 'deleted') 'delete_file' (Text-Of $dl)
+$ld2 = Call 'list_dir' @{ path = '/data/local/tmp' }
+Check ((Text-Of $ld2) -notmatch 'hdcctl_mcp_test') '删除后 list_dir 不含该文件' ''
+
 Write-Output "== 6. 后台保活：AI 操作其他应用时 MCP 仍可用 =="
 Wake
 $la = Call 'launch_app' @{ bundle = 'com.huawei.hmos.calculator' }
@@ -202,6 +262,10 @@ HdShell "aa start -a EntryAbility -b $Bundle" | Out-Null
 Start-Sleep -Seconds 2
 Tap-Control 'Text' 'MCP' | Out-Null
 Start-Sleep -Milliseconds 800
+HdShell 'uitest uiInput swipe 660 800 660 2600 3000' | Out-Null   # 滚回页顶
+Start-Sleep -Milliseconds 500
+HdShell 'uitest uiInput swipe 660 800 660 2600 3000' | Out-Null
+Start-Sleep -Milliseconds 500
 if (Tap-Control 'Button' '停止服务') { Start-Sleep -Seconds 3 }
 Expect-Log 'MCP 服务已停止' '停止服务'
 $r = $null

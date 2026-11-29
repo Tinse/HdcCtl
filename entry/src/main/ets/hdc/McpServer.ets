@@ -1,9 +1,14 @@
 /**
  * 内置 MCP Server（Model Context Protocol，Streamable HTTP 传输：JSON-RPC 2.0 over POST /mcp）。
- * 复刻“大圣自动点击器”的 MCP（我的电脑）能力：电脑端任意 MCP 客户端
- * （DeepSeek Harness / Claude Code / Cursor / Cherry Studio …）用
+ * 复刻“大圣自动点击器”的 MCP（我的电脑）能力，并尽可能全面覆盖 hdc 的功能面：
+ * 电脑端任意 MCP 客户端（DeepSeek Harness / Claude Code / Cursor / Cherry Studio …）用
  *   http://手机局域网IP:端口/mcp  +  Authorization: Bearer <6位配对码>
- * 连接后，即可通过工具让 AI 操作这台手机（截屏 / 点击 / 滑动 / 按键 / UI 树 / 应用 / shell / 脚本）。
+ * 连接后，即可通过工具操作这台手机：
+ *   设备/系统：device_info shell hilog get_param list_processes wake_up lock_screen screen_timeout
+ *   UI/输入 ：screenshot get_ui_tree tap long_press double_tap swipe drag fling press_key input_text tap_text wait_for_text clipboard_set clipboard_get
+ *   应用     ：list_apps app_info launch_app stop_app clear_app_data install_app uninstall_app
+ *   文件     ：list_dir read_file write_file delete_file file_stat
+ *   脚本/流程：run_script wait
  *
  * 协议要点（MCP 2025-03-26 / 2025-06-18 Streamable HTTP）：
  *  - POST /mcp  JSON-RPC：initialize → notifications/initialized → tools/list → tools/call
@@ -18,15 +23,16 @@ import type { WantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { wifiManager } from '@kit.ConnectivityKit';
 import { display } from '@kit.ArkUI';
-import { JT_NULL, JT_NUM, JT_OBJ, JT_STR, JsonParser, JsonVal } from './Json';
-import { Device, ForegroundApp, ScreenShot, UiNode } from './Device';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { JT_BOOL, JT_NULL, JT_NUM, JT_OBJ, JT_STR, JsonParser, JsonVal } from './Json';
+import { Device, ForegroundApp, ScreenShot, UiNode, shellQuote } from './Device';
 import { errText } from './HdcClient';
-import { execScript, ScriptResult } from './Script';
+import { execScript, ScriptResult, sleepMs } from './Script';
 
 const SERVER_NAME: string = 'HdcCtl';
-const SERVER_VERSION: string = '1.0.0';
+const SERVER_VERSION: string = '1.1.0';
 const PROTOCOL_DEFAULT: string = '2025-06-18';
-const MAX_BODY: number = 4 * 1024 * 1024;
+const MAX_BODY: number = 8 * 1024 * 1024;
 const MAX_OUT: number = 20000;
 
 export function lanIp(): string {
@@ -80,49 +86,126 @@ class ToolDef {
   name: string = '';
   desc: string = '';
   schema: string = '';
+  group: string = '';
 }
 
-function tool(name: string, desc: string, schema: string): ToolDef {
+function tool(group: string, name: string, desc: string, schema: string): ToolDef {
   const t: ToolDef = new ToolDef();
+  t.group = group;
   t.name = name;
   t.desc = desc;
   t.schema = schema;
   return t;
 }
 
-const NUM: string = '{"type":"integer"}';
-const STR: string = '{"type":"string"}';
+function obj(props: string, required: string = ''): string {
+  let s: string = '{"type":"object","properties":{' + props + '}';
+  if (required.length > 0) {
+    s += ',"required":[' + required + ']';
+  }
+  return s + '}';
+}
+
+function intP(name: string, desc: string): string {
+  return jsonStr(name) + ':{"type":"integer","description":' + jsonStr(desc) + '}';
+}
+
+function strP(name: string, desc: string): string {
+  return jsonStr(name) + ':{"type":"string","description":' + jsonStr(desc) + '}';
+}
+
+function numP(name: string, desc: string): string {
+  return jsonStr(name) + ':{"type":"number","description":' + jsonStr(desc) + '}';
+}
+
+function boolP(name: string, desc: string): string {
+  return jsonStr(name) + ':{"type":"boolean","description":' + jsonStr(desc) + '}';
+}
+
+const XY: string = '"x","y"';
+const SCR: string = 'screen=1316x2832';
 
 const TOOLS: ToolDef[] = [
-  tool('screenshot', '截取当前屏幕，返回 JPEG 图片（image 块）及分辨率。scale 可缩小（0.25~1）以省 token。',
-    '{"type":"object","properties":{"scale":{"type":"number","description":"缩放比例 0.25~1，默认 1"}}}'),
-  tool('get_ui_tree', '获取当前界面控件树：每个节点的类型/文本/ID/坐标范围与中心坐标(c=)。可按文本过滤，用于精准定位后再 tap。',
-    '{"type":"object","properties":{"filter":{"type":"string","description":"只返回文本/ID/key/类型包含该子串的节点（不区分大小写）"},' +
-    '"max_nodes":{"type":"integer","description":"最多返回节点数，默认 200"}}}'),
-  tool('device_info', '获取设备信息：型号、名称、系统版本、API、屏幕分辨率、hdc 连接状态。', '{"type":"object","properties":{}}'),
-  tool('tap', '点击屏幕坐标 (x, y)。先用 screenshot / get_ui_tree 确定坐标。',
-    '{"type":"object","required":["x","y"],"properties":{"x":' + NUM + ',"y":' + NUM + '}}'),
-  tool('long_press', '长按屏幕坐标 (x, y)。', '{"type":"object","required":["x","y"],"properties":{"x":' + NUM + ',"y":' + NUM + '}}'),
-  tool('double_tap', '双击屏幕坐标 (x, y)。', '{"type":"object","required":["x","y"],"properties":{"x":' + NUM + ',"y":' + NUM + '}}'),
-  tool('swipe', '从 (x1,y1) 滑动到 (x2,y2)。velocity 为速度 px/s，默认 600（越小越慢）。',
-    '{"type":"object","required":["x1","y1","x2","y2"],"properties":{"x1":' + NUM + ',"y1":' + NUM + ',"x2":' + NUM + ',"y2":' + NUM +
-    ',"velocity":' + NUM + '}}'),
-  tool('press_key', '按系统键：Back（返回）、Home（主页）等 uitest 支持的键名。',
-    '{"type":"object","required":["key"],"properties":{"key":' + STR + '}}'),
-  tool('input_text', '在坐标 (x, y) 处输入文本（先点击聚焦输入框再调用）。',
-    '{"type":"object","required":["x","y","text"],"properties":{"x":' + NUM + ',"y":' + NUM + ',"text":' + STR + '}}'),
-  tool('list_apps', '列出已安装应用的包名（共 480+ 个，可用 filter 过滤）。',
-    '{"type":"object","properties":{"filter":' + STR + '}}'),
-  tool('launch_app', '启动应用到前台。ability 可省略（自动查应用主 Ability，如计算器 com.huawei.hmos.calculator → CalculatorAbility）。',
-    '{"type":"object","required":["bundle"],"properties":{"bundle":' + STR + ',"ability":' + STR + '}}'),
-  tool('stop_app', '强制停止应用。', '{"type":"object","required":["bundle"],"properties":{"bundle":' + STR + '}}'),
-  tool('current_app', '获取当前前台应用（包名 / Ability）。', '{"type":"object","properties":{}}'),
-  tool('run_script', '执行多行步骤脚本（每行一条）：tap x y | long x y | double x y | swipe x1 y1 x2 y2 [速度] | back | home | delay ms | ' +
-    'start bundle ability | kill bundle | shell 命令。返回每行执行结果。',
-    '{"type":"object","required":["script"],"properties":{"script":' + STR + '}}'),
-  tool('wait', '等待指定毫秒（≤10000），用于等待动画/页面加载。', '{"type":"object","properties":{"ms":' + NUM + '}}'),
-  tool('shell', '执行任意 hdc shell 命令并返回输出（功能强大，谨慎使用）。例如 param get const.product.model',
-    '{"type":"object","required":["command"],"properties":{"command":' + STR + '}}')
+  // ---------------- 设备 / 系统 ----------------
+  tool('设备', 'device_info', '获取设备信息：型号、名称、系统版本、API、屏幕分辨率、hdc 连接状态、MCP 端点。建议作为第一步。',
+    obj('')),
+  tool('设备', 'shell', '执行任意 hdc shell 命令并返回输出（功能最全：hidumper/ps/aa/bm/param/netstat 等皆可），超时 timeout_ms。' +
+    '这是覆盖 hdc 其余功能的万能入口。', obj(strP('command', 'shell 命令，如 param get const.product.model') + ',' +
+    intP('timeout_ms', '超时毫秒，默认 60000，最大 300000'), '"command"')),
+  tool('设备', 'hilog', '读取系统日志（hilog 缓冲区）。可按级别/标签/正则/pid 过滤，取末尾 lines 行；clear=true 时先清空缓冲区。' +
+    '查看应用崩溃/报错时配合 regex 使用。',
+    obj(intP('lines', '返回末尾行数，默认 200') + ',' + strP('level', '级别 D/I/W/E/F，可组合如 "W,E"') + ',' +
+    strP('tag', '标签，可组合 tag1,tag2') + ',' + strP('regex', '正则过滤表达式') + ',' + intP('pid', '进程 pid') + ',' +
+    strP('type', '日志类型 app/core/init，默认 app') + ',' + boolP('clear', 'true 则只执行 hilog -r 清空并返回'))),
+  tool('设备', 'get_param', '读取系统参数（param get）。name 为空时列出全部（截断）。如 const.product.model、const.product.software.version。',
+    obj(strP('name', '参数名，可空'))),
+  tool('设备', 'list_processes', '列出进程（ps -ef），可按关键字过滤。',
+    obj(strP('filter', '包名/进程名关键字，可空'))),
+  tool('设备', 'wake_up', '点亮屏幕（power-shell wakeup）。锁屏密码仍需手动输入。', obj('')),
+  tool('设备', 'lock_screen', '熄屏锁定（power-shell suspend）。', obj('')),
+  tool('设备', 'screen_timeout', '设置/恢复熄屏时间（power-shell timeout）。自动化期间可设为常亮。',
+    obj(strP('action', 'set=覆盖为 ms 毫秒，restore=恢复系统默认') + ',' + intP('ms', '熄屏时间毫秒，默认 600000'), '"action"')),
+
+  // ---------------- UI / 输入 ----------------
+  tool('UI', 'screenshot', '截取当前屏幕，返回 JPEG 图片（image 块）及分辨率。' + SCR + '；scale 可缩小（0.25~1）以省 token；' +
+    'save_path 非空时同时把 PNG 保存到该设备路径。',
+    obj(numP('scale', '缩放比例 0.25~1，默认 1') + ',' + strP('save_path', '设备上的保存路径，如 /data/local/tmp/a.png，可空'))),
+  tool('UI', 'get_ui_tree', '获取当前界面控件树：每个节点的类型/文本/ID/坐标范围与中心坐标(c=)。可按文本过滤，用于精准定位后再 tap。',
+    obj(strP('filter', '只返回文本/ID/key/类型包含该子串的节点（不区分大小则）') + ',' + intP('max_nodes', '最多返回节点数，默认 200'))),
+  tool('UI', 'tap', '点击屏幕坐标 (x, y)。先用 screenshot / get_ui_tree / tap_text 确定坐标。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
+  tool('UI', 'long_press', '长按屏幕坐标 (x, y)。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
+  tool('UI', 'double_tap', '双击屏幕坐标 (x, y)。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
+  tool('UI', 'swipe', '从 (x1,y1) 滑动到 (x2,y2)。velocity 为速度 px/s，默认 600（越小越慢）。',
+    obj(intP('x1', '') + ',' + intP('y1', '') + ',' + intP('x2', '') + ',' + intP('y2', '') + ',' + intP('velocity', 'px/s，默认 600'),
+      '"x1","y1","x2","y2"')),
+  tool('UI', 'drag', '按住 (x1,y1) 拖到 (x2,y2)（uitest drag，适合滑块/拖放）。', obj(intP('x1', '') + ',' + intP('y1', '') + ',' +
+  intP('x2', '') + ',' + intP('y2', '') + ',' + intP('velocity', 'px/s，默认 600'), '"x1","y1","x2","y2"')),
+  tool('UI', 'fling', '整屏快速甩动（dircFling）。direction：0=左 1=右 2=上 3=下。',
+    obj(intP('direction', '0 左 1 右 2 上 3 下') + ',' + intP('velocity', '200~40000，默认 600'), '"direction"')),
+  tool('UI', 'press_key', '按系统键（uitest keyEvent）：Back 返回、Home 主页、Power 电源、VolumeUp/VolumeDown 音量等。',
+    obj(strP('key', '键名或键码：Back / Home / Power / VolumeUp / VolumeDown'), '"key"')),
+  tool('UI', 'input_text', '在坐标 (x, y) 处输入文本（先点击聚焦输入框再调用）。',
+    obj(intP('x', '') + ',' + intP('y', '') + ',' + strP('text', ''), '"x","y","text"')),
+  tool('UI', 'tap_text', '按控件文本点击：dumpLayout 找到文本匹配的节点并点击其中心（index 取第几个匹配）。省去先查树再算坐标。',
+    obj(strP('text', '控件文本') + ',' + boolP('exact', 'true=完全相等，false=包含（默认）') + ',' + intP('index', '第几个匹配，默认 0'),
+      '"text"')),
+  tool('UI', 'wait_for_text', '轮询等待某文本出现在界面上（每 500ms dumpLayout 一次），出现返回节点坐标，超时返回错误。' +
+    '用于等待页面加载/跳转。',
+    obj(strP('text', '') + ',' + intP('timeout_ms', '默认 10000，最大 60000') + ',' + boolP('exact', 'true=完全相等') + ',' +
+    intP('index', '第几个匹配，默认 0'), '"text"')),
+  tool('UI', 'clipboard_set', '写入系统剪贴板（文本）。', obj(strP('text', ''), '"text"')),
+  tool('UI', 'clipboard_get', '读取系统剪贴板文本（后台时系统可能拒绝）。', obj('')),
+
+  // ---------------- 应用 ----------------
+  tool('应用', 'list_apps', '列出已安装应用的包名（共 480+ 个，可用 filter 过滤）。',
+    obj(strP('filter', '包名关键字，可空'))),
+  tool('应用', 'app_info', '查询应用信息（bm dump -n）：版本、厂商、入口 Ability、全部 Ability、安装/更新时间、是否调试包等。',
+    obj(strP('bundle', '包名'), '"bundle"')),
+  tool('应用', 'launch_app', '启动应用到前台。ability 可省略（自动查应用主 Ability，如计算器 com.huawei.hmos.calculator → CalculatorAbility）。',
+    obj(strP('bundle', '') + ',' + strP('ability', '可空'), '"bundle"')),
+  tool('应用', 'stop_app', '强制停止应用（aa force-stop）。', obj(strP('bundle', ''), '"bundle"')),
+  tool('应用', 'current_app', '获取当前前台应用：包名 + Ability + 任务 ID（aa dump -l 解析）。', obj('')),
+  tool('应用', 'clear_app_data', '清除应用数据/缓存（bm clean）。cache_only=true 只清缓存。谨慎：会删除应用本地数据。',
+    obj(strP('bundle', '') + ',' + boolP('cache_only', 'true=只清缓存，false=清数据（默认 false）'), '"bundle"')),
+  tool('应用', 'install_app', '安装设备上已有的 hap/hsp/app（bm install -p）。需先把包传到手机（如 /data/local/tmp）。',
+    obj(strP('path', '设备上的包路径') + ',' + boolP('replace', 'true=覆盖安装（默认）'), '"path"')),
+  tool('应用', 'uninstall_app', '卸载应用（bm uninstall -n）。谨慎。', obj(strP('bundle', ''), '"bundle"')),
+
+  // ---------------- 文件 ----------------
+  tool('文件', 'list_dir', '列目录（ls -la）。', obj(strP('path', '目录路径，默认 /data/local/tmp'))),
+  tool('文件', 'read_file', '读取设备上的文本文件（cat），截断到 max_chars。二进制文件会输出乱码。',
+    obj(strP('path', '') + ',' + intP('max_chars', '默认 20000'), '"path"')),
+  tool('文件', 'write_file', '把文本写入设备文件（经 base64 解码落盘，父目录须存在，内容 ≤ 48KB）。' +
+    '如 /data/local/tmp/x.txt、脚本、JSON。',
+    obj(strP('path', '') + ',' + strP('content', '文本内容'), '"path","content"')),
+  tool('文件', 'delete_file', '删除文件或目录（rm -rf）。谨慎：不可恢复。', obj(strP('path', '绝对路径'), '"path"')),
+  tool('文件', 'file_stat', '查看文件/目录属性（ls -ld）。', obj(strP('path', ''), '"path"')),
+
+  // ---------------- 脚本 / 流程 ----------------
+  tool('脚本', 'run_script', '执行多行步骤脚本（每行一条）：tap x y | long x y | double x y | swipe x1 y1 x2 y2 [速度] | back | home | delay ms | ' +
+    'text x y "文本" | start bundle ability | kill bundle | screen | shell 命令。返回每行执行结果。',
+    obj(strP('script', ''), '"script"')),
+  tool('脚本', 'wait', '等待指定毫秒（≤10000），用于等待动画/页面加载。', obj(intP('ms', '默认 500')))
 ];
 
 class HttpReq {
@@ -175,6 +258,14 @@ function clip(s: string, max: number): string {
   return s.substring(0, max) + '\n…(已截断，共 ' + s.length + ' 字符)';
 }
 
+function tailLines(s: string, n: number): string {
+  const lines: string[] = s.split('\n');
+  if (lines.length <= n) {
+    return s;
+  }
+  return lines.slice(lines.length - n).join('\n');
+}
+
 function argNum(a: JsonVal | null, key: string, def: number): number {
   if (a === null || a.type !== JT_OBJ) {
     return def;
@@ -208,6 +299,26 @@ function argStr(a: JsonVal | null, key: string, def: string): string {
     return String(v.num);
   }
   return def;
+}
+
+function argBool(a: JsonVal | null, key: string, def: boolean): boolean {
+  if (a === null || a.type !== JT_OBJ) {
+    return def;
+  }
+  const v: JsonVal | null = a.get(key);
+  if (v === null) {
+    return def;
+  }
+  if (v.type === JT_NUM) {
+    return v.num !== 0;
+  }
+  if (v.type === JT_STR) {
+    return v.str === 'true' || v.str === '1';
+  }
+  if (v.type === JT_NULL) {
+    return def;
+  }
+  return v.type === JT_BOOL && v.bool;
 }
 
 export class McpServer {
@@ -249,6 +360,25 @@ export class McpServer {
     return 'http://' + (ip.length > 0 ? ip : '手机IP') + ':' + this.port + '/mcp';
   }
 
+  toolCount(): number {
+    return TOOLS.length;
+  }
+
+  /** 按分组列出工具（MCP 页展示用） */
+  toolSummaries(): string[] {
+    const out: string[] = [];
+    let group: string = '';
+    for (const t of TOOLS) {
+      if (t.group !== group) {
+        group = t.group;
+        out.push('【' + group + '】');
+      }
+      const d: string = t.desc.indexOf('。') > 0 ? t.desc.substring(0, t.desc.indexOf('。')) : t.desc;
+      out.push(t.name + ' — ' + d);
+    }
+    return out;
+  }
+
   private log(line: string): void {
     if (this.onLog !== null) {
       this.onLog(line);
@@ -271,7 +401,7 @@ export class McpServer {
     this.port = port;
     this.running = true;
     const bg: string = await this.startBackground();
-    this.log('MCP 服务已启动 ' + this.url() + (bg.length === 0 ? '' : '（后台保活失败: ' + bg + '）'));
+    this.log('MCP 服务已启动 ' + this.url() + '（' + TOOLS.length + ' 个工具）' + (bg.length === 0 ? '' : '（后台保活失败: ' + bg + '）'));
   }
 
   async stop(): Promise<void> {
@@ -567,15 +697,19 @@ export class McpServer {
         ' --header "Authorization: Bearer ' + this.token + '"</pre>' +
         '<h3>Cursor / Cherry Studio / 通用 JSON</h3><pre>' + this.clientJson() + '</pre>';
     }
+    let tools: string = '';
+    for (const t of TOOLS) {
+      tools += '<li><code>' + t.name + '</code> ' + t.desc + '</li>';
+    }
     return '<!doctype html><html><head><meta charset="utf-8"><title>HdcCtl MCP</title>' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-      '<style>body{font-family:system-ui;background:#121418;color:#eee;padding:24px}code{color:#4FC3F7}' +
-      'pre{background:#1e2229;padding:12px;border-radius:8px;white-space:pre-wrap}</style></head><body>' +
+      '<style>body{font-family:system-ui;background:#121418;color:#eee;padding:24px;max-width:900px;margin:auto}code{color:#4FC3F7}' +
+      'pre{background:#1e2229;padding:12px;border-radius:8px;white-space:pre-wrap}li{margin:4px 0;font-size:13px}</style></head><body>' +
       '<h2>HdcCtl MCP Server</h2><p>Endpoint: <code>' + this.url() + '</code></p>' +
       (authed ? '<p>Authorization: <code>Bearer ' + this.token + '</code></p>' :
         '<p>配对码请在手机 HdcCtl 的 MCP 页查看</p>') +
       '<p>工具数: ' + TOOLS.length + ' · 请求 ' + this.reqCount + ' · 调用 ' + this.callCount + '</p>' + cfg +
-      '</body></html>';
+      '<h3>工具</h3><ul>' + tools + '</ul></body></html>';
   }
 
   /** 生成通用客户端配置 JSON（Cursor / Cherry Studio / Claude Desktop 等） */
@@ -584,7 +718,7 @@ export class McpServer {
       ',"headers":{"Authorization":' + jsonStr('Bearer ' + this.token) + '}}}}';
   }
 
-  /** DeepSeek Harness (@deepseek-ai/dsh-mcp-client / dsh-mcp-center) 的 YAML 片段 */
+  /** DeepSeek Harness（@deepseek-ai/dsh-mcp-client / dsh-mcp-center）的 YAML 片段 */
   harnessYaml(): string {
     return '- insert:\n' +
       '    - id: mcp-hdcctl\n' +
@@ -664,8 +798,10 @@ export class McpServer {
       const result: string = '{"protocolVersion":' + jsonStr(version) +
         ',"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":' + jsonStr(SERVER_NAME) +
         ',"version":' + jsonStr(SERVER_VERSION) +
-        '},"instructions":"这是 HarmonyOS 手机 HdcCtl 内置的 MCP 服务。操作流程：device_info 看分辨率 → ' +
-        'screenshot / get_ui_tree 定位控件 → tap/swipe/input_text/press_key 操作 → 再 screenshot 确认。坐标为屏幕像素。"}';
+        '},"instructions":"这是 HarmonyOS 手机上 HdcCtl 内置的 MCP 服务（等价于一个 hdc shell + uitest 自动化通道）。' +
+        '操作流程：device_info 看分辨率 → screenshot / get_ui_tree 定位控件（或直接 tap_text 按文本点击）→ ' +
+        'tap/swipe/input_text/press_key 操作 → wait_for_text 等待 → screenshot 确认。坐标为屏幕像素。' +
+        '其余能力：shell（任意 hdc shell 命令）、hilog、文件读写、应用安装/卸载/清数据、run_script。"}';
       this.log('MCP initialize ' + version);
       return this.rpcResult(idv, result);
     }
@@ -724,8 +860,8 @@ export class McpServer {
     throw new Error('hdc 未连接');
   }
 
-  private async screenshotB64(scale: number): Promise<string> {
-    const shot: ScreenShot = await this.dev.screenShot();
+  private async screenshotB64(scale: number, savePath: string): Promise<string> {
+    const shot: ScreenShot = await this.dev.screenShot(savePath);
     const pm: image.PixelMap | null = shot.pixelMap;
     if (pm === null) {
       throw new Error('截屏失败：无图像数据');
@@ -777,6 +913,22 @@ export class McpServer {
     return size + lines.length + ' 个节点（●=可点击，c=中心坐标）\n' + lines.join('\n');
   }
 
+  /** 按文本查找节点（exact=完全相等；index=第几个匹配） */
+  private async findText(text: string, exact: boolean, index: number): Promise<UiNode | null> {
+    const nodes: UiNode[] = await this.dev.uiTree();
+    let k: number = 0;
+    for (const n of nodes) {
+      const hit: boolean = exact ? n.text === text : n.text.indexOf(text) >= 0;
+      if (hit) {
+        if (k === index) {
+          return n;
+        }
+        k++;
+      }
+    }
+    return null;
+  }
+
   private toolNames(): string {
     const names: string[] = [];
     for (const t of TOOLS) {
@@ -785,24 +937,136 @@ export class McpServer {
     return names.join(', ');
   }
 
+  private async shell(cmd: string, timeoutMs: number): Promise<string> {
+    const t: number = Math.min(300000, Math.max(1000, timeoutMs));
+    return this.dev.raw().shell(cmd, t);
+  }
+
   private async callTool(name: string, args: JsonVal | null): Promise<ToolOut> {
     const out: ToolOut = new ToolOut();
     try {
       if (name === 'wait') {
         const ms: number = Math.min(10000, Math.max(0, argNum(args, 'ms', 500)));
-        await new Promise<void>((resolve: () => void) => {
-          setTimeout(resolve, ms);
-        });
+        await sleepMs(ms);
         out.text = 'waited ' + ms + 'ms';
         return out;
       }
+      if (name === 'clipboard_set') {
+        const text: string = argStr(args, 'text', '');
+        const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+        await pasteboard.getSystemPasteboard().setData(data);
+        out.text = 'clipboard set (' + text.length + ' 字符)';
+        return out;
+      }
+      if (name === 'clipboard_get') {
+        const d: pasteboard.PasteData = await pasteboard.getSystemPasteboard().getData();
+        let t: string | undefined = d.getPrimaryText();
+        if (t === undefined || t === null || t.length === 0) {
+          // 非纯文本记录时尝试把首条记录转成文本
+          try {
+            if (d.getRecordCount() > 0) {
+              t = await d.getRecordAt(0).convertToText();
+            }
+          } catch (e2) {
+            t = '';
+          }
+        }
+        if (t === undefined || t === null) {
+          t = '';
+        }
+        out.text = t.length > 0 ? t : '(剪贴板为空，或系统隐私策略禁止当前应用读取剪贴板)';
+        return out;
+      }
       await this.ensureHdc();
+
+      // ---------------- 设备 / 系统 ----------------
+      if (name === 'device_info') {
+        const info: string = await this.dev.deviceInfo();
+        const sz2: number[] = screenSize();
+        if (sz2[0] > 0) {
+          this.screenW = sz2[0];
+          this.screenH = sz2[1];
+        }
+        out.text = 'hdc: ' + this.dev.raw().getStateMessage() + '\n' + info.trim() + (this.screenW > 0 ?
+          '\nscreen=' + this.screenW + 'x' + this.screenH : '') + '\nmcp=' + this.url() +
+          '\ntools=' + TOOLS.length;
+        return out;
+      }
+      if (name === 'shell') {
+        const cmd: string = argStr(args, 'command', '');
+        if (cmd.trim().length === 0) {
+          throw new Error('参数 command 必填');
+        }
+        out.text = clip(await this.shell(cmd, argNum(args, 'timeout_ms', 60000)), MAX_OUT);
+        return out;
+      }
+      if (name === 'hilog') {
+        if (argBool(args, 'clear', false)) {
+          out.text = clip(await this.shell('hilog -r', 20000), 2000);
+          return out;
+        }
+        let cmd2: string = 'hilog -x -t ' + shellQuote(argStr(args, 'type', 'app'));
+        const level: string = argStr(args, 'level', '');
+        const tag: string = argStr(args, 'tag', '');
+        const regex: string = argStr(args, 'regex', '');
+        const pid: number = argNum(args, 'pid', 0);
+        if (level.length > 0) {
+          cmd2 += ' -L ' + shellQuote(level);
+        }
+        if (tag.length > 0) {
+          cmd2 += ' -T ' + shellQuote(tag);
+        }
+        if (pid > 0) {
+          cmd2 += ' -P ' + pid;
+        }
+        if (regex.length > 0) {
+          cmd2 += ' -e ' + shellQuote(regex);
+        }
+        const raw: string = await this.shell(cmd2, 60000);
+        out.text = clip(tailLines(raw, Math.round(argNum(args, 'lines', 200))), MAX_OUT);
+        return out;
+      }
+      if (name === 'get_param') {
+        const pn: string = argStr(args, 'name', '');
+        out.text = clip(await this.shell(pn.length > 0 ? 'param get ' + shellQuote(pn) : 'param get', 20000), MAX_OUT);
+        return out;
+      }
+      if (name === 'list_processes') {
+        const f: string = argStr(args, 'filter', '').toLowerCase();
+        const raw2: string = await this.shell('ps -ef', 20000);
+        const lines: string[] = [];
+        for (const l of raw2.split('\n')) {
+          if (f.length === 0 || l.toLowerCase().indexOf(f) >= 0) {
+            lines.push(l);
+          }
+        }
+        out.text = clip(lines.length + ' 行\n' + lines.join('\n'), MAX_OUT);
+        return out;
+      }
+      if (name === 'wake_up') {
+        out.text = clip(await this.shell('power-shell wakeup', 10000), 500);
+        return out;
+      }
+      if (name === 'lock_screen') {
+        out.text = clip(await this.shell('power-shell suspend', 10000), 500);
+        return out;
+      }
+      if (name === 'screen_timeout') {
+        const action: string = argStr(args, 'action', 'set');
+        const ms: number = argNum(args, 'ms', 600000);
+        out.text = clip(await this.shell(action === 'restore' ? 'power-shell timeout -r' :
+          'power-shell timeout -o ' + Math.round(ms), 10000), 500);
+        return out;
+      }
+
+      // ---------------- UI / 输入 ----------------
       if (name === 'screenshot') {
         const t0: number = Date.now();
-        const b64: string = await this.screenshotB64(argNum(args, 'scale', 1));
+        const savePath: string = argStr(args, 'save_path', '');
+        const b64: string = await this.screenshotB64(argNum(args, 'scale', 1), savePath);
         out.imageB64 = b64;
         out.text = '截屏 ' + this.screenW + '×' + this.screenH + ' JPEG ' + Math.round(b64.length * 0.75 / 1024) + 'KB ' +
-          (Date.now() - t0) + 'ms';
+          (Date.now() - t0) + 'ms' + (savePath.length > 0 ? ' 已保存 ' + savePath : '');
         return out;
       }
       if (name === 'get_ui_tree') {
@@ -814,17 +1078,6 @@ export class McpServer {
         }
         out.text = clip(this.formatTree(nodes, argStr(args, 'filter', ''),
           Math.round(argNum(args, 'max_nodes', 200))), MAX_OUT);
-        return out;
-      }
-      if (name === 'device_info') {
-        const info: string = await this.dev.deviceInfo();
-        const sz2: number[] = screenSize();
-        if (sz2[0] > 0) {
-          this.screenW = sz2[0];
-          this.screenH = sz2[1];
-        }
-        out.text = 'hdc: ' + this.dev.raw().getStateMessage() + '\n' + info.trim() + (this.screenW > 0 ?
-          '\nscreen=' + this.screenW + 'x' + this.screenH : '') + '\nmcp=' + this.url();
         return out;
       }
       if (name === 'tap' || name === 'long_press' || name === 'double_tap') {
@@ -843,17 +1096,31 @@ export class McpServer {
         out.text = name + ' ' + x + ',' + y + ' OK';
         return out;
       }
-      if (name === 'swipe') {
+      if (name === 'swipe' || name === 'drag') {
         const v: number = argNum(args, 'velocity', 600);
-        await this.dev.swipe(Math.round(argNum(args, 'x1', 0)), Math.round(argNum(args, 'y1', 0)),
-          Math.round(argNum(args, 'x2', 0)), Math.round(argNum(args, 'y2', 0)), v > 0 ? v : 600);
-        out.text = 'swipe OK';
+        const x1: number = Math.round(argNum(args, 'x1', 0));
+        const y1: number = Math.round(argNum(args, 'y1', 0));
+        const x2: number = Math.round(argNum(args, 'x2', 0));
+        const y2: number = Math.round(argNum(args, 'y2', 0));
+        if (name === 'swipe') {
+          await this.dev.swipe(x1, y1, x2, y2, v > 0 ? v : 600);
+        } else {
+          await this.dev.drag(x1, y1, x2, y2, v > 0 ? v : 600);
+        }
+        out.text = name + ' ' + x1 + ',' + y1 + ' → ' + x2 + ',' + y2 + ' OK';
+        return out;
+      }
+      if (name === 'fling') {
+        const dir: number = Math.round(argNum(args, 'direction', 3));
+        const fv: number = argNum(args, 'velocity', 600);
+        await this.dev.fling(dir, fv > 0 ? fv : 600);
+        out.text = 'fling direction=' + dir + ' OK';
         return out;
       }
       if (name === 'press_key') {
         const key: string = argStr(args, 'key', '');
         if (key.length === 0) {
-          throw new Error('参数 key 必填（Back / Home）');
+          throw new Error('参数 key 必填（Back / Home / Power …）');
         }
         await this.dev.keyEvent(key);
         out.text = 'key ' + key + ' OK';
@@ -868,17 +1135,63 @@ export class McpServer {
         out.text = 'input_text OK (' + text.length + ' 字符)';
         return out;
       }
+      if (name === 'tap_text' || name === 'wait_for_text') {
+        const text: string = argStr(args, 'text', '');
+        if (text.length === 0) {
+          throw new Error('参数 text 必填');
+        }
+        const exact: boolean = argBool(args, 'exact', false);
+        const index: number = Math.round(argNum(args, 'index', 0));
+        let node: UiNode | null = await this.findText(text, exact, index);
+        if (name === 'wait_for_text') {
+          const deadline: number = Date.now() + Math.min(60000, Math.max(500, argNum(args, 'timeout_ms', 10000)));
+          while (node === null && Date.now() < deadline) {
+            await sleepMs(500);
+            node = await this.findText(text, exact, index);
+          }
+          if (node === null) {
+            throw new Error('等待超时：界面上未出现文本 "' + text + '"');
+          }
+          out.text = '出现 "' + text + '" (' + node.x1 + ',' + node.y1 + ')-(' + node.x2 + ',' + node.y2 + ') c=(' +
+            node.cx() + ',' + node.cy() + ')';
+          return out;
+        }
+        if (node === null) {
+          throw new Error('界面上未找到文本 "' + text + '"（可用 get_ui_tree 查看当前节点）');
+        }
+        await this.dev.click(node.cx(), node.cy());
+        out.text = 'tap_text "' + text + '" at (' + node.cx() + ',' + node.cy() + ') OK';
+        return out;
+      }
+
+      // ---------------- 应用 ----------------
       if (name === 'list_apps') {
         const apps: string[] = await this.dev.listApps();
-        const f: string = argStr(args, 'filter', '').toLowerCase();
+        const f3: string = argStr(args, 'filter', '').toLowerCase();
         const picked: string[] = [];
         for (const a of apps) {
-          if (f.length === 0 || a.toLowerCase().indexOf(f) >= 0) {
+          if (f3.length === 0 || a.toLowerCase().indexOf(f3) >= 0) {
             picked.push(a);
           }
         }
-        out.text = clip('共 ' + apps.length + ' 个应用' + (f.length > 0 ? '，匹配 ' + picked.length + ' 个' : '') + '\n' +
+        out.text = clip('共 ' + apps.length + ' 个应用' + (f3.length > 0 ? '，匹配 ' + picked.length + ' 个' : '') + '\n' +
           picked.join('\n'), MAX_OUT);
+        return out;
+      }
+      if (name === 'app_info') {
+        const b: string = argStr(args, 'bundle', '');
+        if (b.length === 0) {
+          throw new Error('参数 bundle 必填');
+        }
+        const raw3: string = await this.shell('bm dump -n ' + shellQuote(b), 20000);
+        const keep: RegExp = /"(versionName|versionCode|vendor|mainAbility|mainElementName|mainName|installTime|updateTime|label|name|debug|appProvisionType|minApiVersion|targetVersion|hapPath|moduleName|enabled|exported)"\s*:/;
+        const lines2: string[] = [];
+        for (const l of raw3.split('\n')) {
+          if (keep.test(l)) {
+            lines2.push(l.trim());
+          }
+        }
+        out.text = clip('共 ' + lines2.length + ' 项\n' + lines2.join('\n'), MAX_OUT);
         return out;
       }
       if (name === 'launch_app') {
@@ -899,33 +1212,107 @@ export class McpServer {
       }
       if (name === 'current_app') {
         const fg: ForegroundApp = await this.dev.foreground();
-        out.text = '前台应用: ' + fg.bundle + ' / ' + fg.ability;
+        let block: string = '';
+        const blocks: string[] = fg.raw.split(/(?=Mission ID #)/);
+        for (const b of blocks) {
+          if (b.indexOf('state #FOREGROUND') >= 0 || b.indexOf('app state #FOREGROUND') >= 0) {
+            block = b.trim();
+            break;
+          }
+        }
+        out.text = 'bundle=' + fg.bundle + '\nability=' + fg.ability + (block.length > 0 ? '\n' + clip(block, 700) : '');
         return out;
       }
+      if (name === 'clear_app_data') {
+        const bundle3: string = argStr(args, 'bundle', '');
+        if (bundle3.length === 0) {
+          throw new Error('参数 bundle 必填');
+        }
+        out.text = clip(await this.shell('bm clean -n ' + shellQuote(bundle3) + (argBool(args, 'cache_only', false) ? ' -c' : ' -d'),
+          30000), 2000);
+        return out;
+      }
+      if (name === 'install_app') {
+        const p: string = argStr(args, 'path', '');
+        if (p.length === 0) {
+          throw new Error('参数 path 必填（设备上的 hap/hsp 路径）');
+        }
+        out.text = clip(await this.shell('bm install -p ' + shellQuote(p) + (argBool(args, 'replace', true) ? ' -r' : ''),
+          300000), 4000);
+        return out;
+      }
+      if (name === 'uninstall_app') {
+        const bundle4: string = argStr(args, 'bundle', '');
+        if (bundle4.length === 0) {
+          throw new Error('参数 bundle 必填');
+        }
+        out.text = clip(await this.shell('bm uninstall -n ' + shellQuote(bundle4), 60000), 2000);
+        return out;
+      }
+
+      // ---------------- 文件 ----------------
+      if (name === 'list_dir') {
+        const p2: string = argStr(args, 'path', '/data/local/tmp');
+        out.text = clip(await this.shell('ls -la ' + shellQuote(p2), 20000), MAX_OUT);
+        return out;
+      }
+      if (name === 'read_file') {
+        const p3: string = argStr(args, 'path', '');
+        if (p3.length === 0) {
+          throw new Error('参数 path 必填');
+        }
+        out.text = clip(await this.shell('cat ' + shellQuote(p3), 30000), Math.round(argNum(args, 'max_chars', 20000)));
+        return out;
+      }
+      if (name === 'write_file') {
+        const p4: string = argStr(args, 'path', '');
+        const content: string = argStr(args, 'content', '');
+        if (p4.length === 0) {
+          throw new Error('参数 path 必填');
+        }
+        if (content.length > 48000) {
+          throw new Error('内容过长（≤48KB）');
+        }
+        const bytes: Uint8Array = this.encoder.encode(content);
+        const b64: string = new util.Base64Helper().encodeToStringSync(bytes);
+        out.text = clip(await this.shell('echo ' + b64 + ' | base64 -d > ' + shellQuote(p4) + ' && ls -l ' + shellQuote(p4), 30000),
+          1000);
+        return out;
+      }
+      if (name === 'delete_file') {
+        const p5: string = argStr(args, 'path', '');
+        if (p5.length < 2 || p5.charAt(0) !== '/') {
+          throw new Error('参数 path 必须是绝对路径');
+        }
+        out.text = clip(await this.shell('rm -rf ' + shellQuote(p5) + ' && echo deleted', 30000), 500);
+        return out;
+      }
+      if (name === 'file_stat') {
+        const p6: string = argStr(args, 'path', '');
+        if (p6.length === 0) {
+          throw new Error('参数 path 必填');
+        }
+        out.text = clip(await this.shell('ls -ld ' + shellQuote(p6), 20000), 1000);
+        return out;
+      }
+
+      // ---------------- 脚本 / 流程 ----------------
       if (name === 'run_script') {
         const script: string = argStr(args, 'script', '');
         if (script.trim().length === 0) {
           throw new Error('参数 script 必填');
         }
         const results: ScriptResult[] = await execScript(this.dev, script, (): boolean => false);
-        const lines: string[] = [];
+        const lines3: string[] = [];
         let allOk: boolean = true;
         for (let i: number = 0; i < results.length; i++) {
-          lines.push('[' + (i + 1) + '] ' + results[i].line + (results[i].ok ? ' ✓' : ' ✗ ' + results[i].error));
+          lines3.push('[' + (i + 1) + '] ' + results[i].line + (results[i].ok ? ' ✓' : ' ✗ ' + results[i].error));
           if (!results[i].ok) {
             allOk = false;
           }
         }
-        out.text = clip((allOk ? '脚本完成 ' : '脚本中断 ') + lines.length + ' 行\n' + lines.join('\n'), MAX_OUT);
+        out.text = clip((allOk ? '脚本完成 ' : '脚本中断 ') + lines3.length + ' 行\n' + lines3.join('\n'), MAX_OUT);
         out.isError = !allOk;
-        return out;
-      }
-      if (name === 'shell') {
-        const cmd: string = argStr(args, 'command', '');
-        if (cmd.trim().length === 0) {
-          throw new Error('参数 command 必填');
-        }
-        out.text = clip(await this.dev.raw().shell(cmd, 60000), MAX_OUT);
         return out;
       }
       out.isError = true;

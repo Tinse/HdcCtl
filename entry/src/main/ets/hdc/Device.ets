@@ -55,7 +55,7 @@ function stripWs(s: string): string {
   return out;
 }
 
-function shellQuote(s: string): string {
+export function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, `'\\''`) + "'";
 }
 
@@ -88,6 +88,16 @@ export class Device {
     return this.client.shell('uitest uiInput swipe ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
   }
 
+  /** 拖拽（uitest drag，与 swipe 同参，语义为按住拖动） */
+  async drag(x1: number, y1: number, x2: number, y2: number, velocity: number = 600): Promise<string> {
+    return this.client.shell('uitest uiInput drag ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
+  }
+
+  /** 方向甩动：direction 0=左 1=右 2=上 3=下 */
+  async fling(direction: number, velocity: number = 600): Promise<string> {
+    return this.client.shell('uitest uiInput dircFling ' + direction + ' ' + velocity);
+  }
+
   /** key: Back / Home / Power 等（uitest keyEvent 支持的键名或键码） */
   async keyEvent(key: string): Promise<string> {
     return this.client.shell('uitest uiInput keyEvent ' + key);
@@ -97,7 +107,8 @@ export class Device {
     return this.client.shell('uitest uiInput inputText ' + x + ' ' + y + ' ' + shellQuote(text));
   }
 
-  async screenShot(): Promise<ScreenShot> {
+  /** savePath 非空时把 PNG 复制到该设备路径保留（否则截完即删） */
+  async screenShot(savePath: string = ''): Promise<ScreenShot> {
     const t0: number = Date.now();
     const shot: ScreenShot = new ScreenShot();
     const path: string = TMP + (this.seq++ % 2) + '.png';
@@ -106,6 +117,9 @@ export class Device {
     const clean: string = stripWs(b64);
     if (clean.length < 200) {
       throw new Error('截屏失败: ' + b64.substring(0, 300));
+    }
+    if (savePath.length > 0) {
+      await this.client.shell('cp ' + path + ' ' + shellQuote(savePath), 20000);
     }
     const bytes: Uint8Array = new util.Base64Helper().decodeSync(clean);
     const ab: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);

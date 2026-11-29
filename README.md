@@ -12,10 +12,20 @@
 - 脚本页：任意 `hdc shell` 命令；步骤脚本（tap/long/double/swipe/back/home/delay/text/start/kill/screen/shell）
 - **MCP 页（复刻大圣自动点击器“我的电脑 / MCP”）：手机内置标准 MCP Server（Streamable HTTP）**，电脑端任意 MCP 客户端
   （DeepSeek Harness / Claude Code / Cursor / Cherry Studio / Claude Desktop …）填 `http://手机IP:8899/mcp` +
-  `Authorization: Bearer <6位配对码>` 即可让 AI 操作这台手机；16 个工具：screenshot / get_ui_tree / device_info / tap /
-  long_press / double_tap / swipe / press_key / input_text / list_apps / launch_app / stop_app / current_app / run_script /
-  wait / shell。启动后申请长时任务（通知栏常驻“正在运行数据传输任务”），HdcCtl 退到后台时 AI 仍能操作其他应用。
+  `Authorization: Bearer <6位配对码>` 即可让 AI 操作这台手机；**37 个工具，尽可能全面覆盖 hdc 的功能面**：
+  - 设备/系统（8）：device_info · shell（任意 hdc shell 命令，万能入口）· hilog（级别/标签/正则/pid 过滤，清空）·
+    get_param（param get）· list_processes（ps -ef）· wake_up · lock_screen · screen_timeout（常亮/恢复）
+  - UI/输入（14）：screenshot（JPEG image 块，scale 缩放，save_path 存设备）· get_ui_tree · tap · long_press · double_tap ·
+    swipe · drag · fling（整屏甩动）· press_key · input_text · **tap_text**（按控件文本点击）· **wait_for_text**（轮询等文本出现）·
+    clipboard_set · clipboard_get
+  - 应用（8）：list_apps · app_info（bm dump -n 摘要）· launch_app · stop_app · current_app · clear_app_data（bm clean）·
+    install_app（bm install -p）· uninstall_app
+  - 文件（5）：list_dir（ls -la）· read_file · write_file（base64 落盘，≤48KB）· delete_file · file_stat
+  - 脚本/流程（2）：run_script（tap/swipe/delay/text/start/kill/shell 多行脚本）· wait
+  启动后申请长时任务（通知栏常驻“正在运行数据传输任务”），HdcCtl 退到后台时 AI 仍能操作其他应用。
   页内提供“复制 Claude Code 命令 / JSON 配置 / Harness YAML”与“本机自测”。
+  实机已知限制（系统权限）：`param set` 对 shell 用户失败（errNum 1001，故不提供 set_param）；`hilog -x` 不能与 `-z` 组合
+  （改为 `-x` + 过滤后本地取尾部）；剪贴板读取受系统隐私策略限制（`clipboard_get` 为尽力而为）；未提供 reboot（会杀掉 MCP 自身）。
 - 日志页：状态、流量统计（同时输出到 hilog，tag `JSAPP`，可用 `hdc shell hilog | grep HdcCtl` 看）
 - 关于页：公钥指纹、重置密钥
 
@@ -53,14 +63,14 @@ HdcCtl/
 │  ├─ hdc/HdcClient.ets            TCP 连接、会话握手、鉴权状态机、命令队列
 │  ├─ hdc/Device.ets               截屏(uiTest screenCap+base64)、uiInput、dumpLayout、aa/bm、前台应用解析
 │  ├─ hdc/Script.ets               步骤脚本执行器（屏幕页/脚本页/MCP 共用）
-│  ├─ hdc/McpServer.ets            内置 MCP Server：TCP 监听 + 最小 HTTP/1.1 + JSON-RPC 2.0 + 16 个工具 + 长时任务保活
+│  ├─ hdc/McpServer.ets            内置 MCP Server：TCP 监听 + 最小 HTTP/1.1 + JSON-RPC 2.0 + 37 个工具（覆盖 hdc 全功能面）+ 长时任务保活
 │  ├─ hdc/Json.ets                 轻量 JSON 解析（解析 dumpLayout / JSON-RPC）
 │  └─ pages/Index.ets              UI（屏幕 / 脚本 / MCP / 日志 / 关于）
 ├─ signing/                        hdcctl.p12(口令 HdcCtl123456) / hdcctl.csr / hdcctl_debug.cer / hdcctl_debug_profile.p7b
 ├─ build.ps1                       构建 / 签名 / 安装一键脚本
 ├─ phone.ps1                       实机辅助：截图、控件树、点击、输入、按键、hilog
 ├─ test-ondevice.ps1               实机自动化测试（按控件文本定位点击，读取 App 日志页判定 PASS/FAIL）
-└─ test-mcp.ps1                    MCP 实机端到端测试（从电脑端按 MCP 协议鉴权、initialize、tools/list、逐个工具调用、后台保活、停止）
+└─ test-mcp.ps1                    MCP 实机端到端测试（从电脑端按 MCP 协议鉴权、initialize、tools/list、逐个工具调用、hdc 全功能面、后台保活、停止；53 项断言）
 ```
 
 ## 构建 / 安装
@@ -82,9 +92,9 @@ AGC 侧材料（已创建）：应用 `HdcCtl`（com.gtc.hdcctl，APP ID 6917623
 4. 鉴权：AUTH_NONE(TLV authtype=1) → 守护进程 AUTH_PUBLICKEY → 发 `hostname\fPEM` → 守护进程 AUTH_SIGNATURE(buf=20 字节 token) → RSA-PSS-SHA512(salt 64, MGF1-SHA512) 签名 base64 回传 → AUTH_OK
 5. 命令：`CMD_UNITY_EXECUTE(1001)` 直接发送命令串（无 `shell ` 前缀），输出经 `CMD_KERNEL_ECHO_RAW(10)` 回传，`CMD_KERNEL_CHANNEL_CLOSE(2)` 表示结束
 
-## MCP 协议要点（Streamable HTTP，已在真机验证 29/29）
+## MCP 协议要点（Streamable HTTP，已在真机验证 53/53）
 1. `POST /mcp`，JSON-RPC 2.0；`initialize` 回 `protocolVersion`（回显客户端请求的 2024-11-05 / 2025-03-26 / 2025-06-18）、`capabilities.tools`、`serverInfo`，响应头带 `Mcp-Session-Id`
-2. notification（如 `notifications/initialized`，无 id）→ `202 Accepted` 无 body；`tools/list` → 16 个工具的 `inputSchema`；`tools/call` → `{content:[image?, text], isError}`
+2. notification（如 `notifications/initialized`，无 id）→ `202 Accepted` 无 body；`tools/list` → 37 个工具的 `inputSchema`；`tools/call` → `{content:[image?, text], isError}`
 3. `screenshot` 返回 `{type:"image", data:<base64 jpeg>, mimeType:"image/jpeg"}`（`scale` 可缩小），`GET /mcp`（SSE 上行）→ 405，`DELETE /mcp` → 200
 4. 鉴权：`Authorization: Bearer <6位配对码>`（或 `?token=`/`?code=`），错误 → 401；配对码持久化在 Preferences（`hdcctl/mcpCode`），首页 `GET /` 未鉴权不显示配对码
 5. 后台保活：`backgroundTaskManager.startBackgroundRunning(DATA_TRANSFER)` + module.json5 中 **ability 级** `backgroundModes: ["dataTransfer"]` + `KEEP_BACKGROUND_RUNNING` 权限；实测 HdcCtl 退后台 12s 后工具仍可用
