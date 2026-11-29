@@ -170,28 +170,51 @@ export class Device {
     const fg: ForegroundApp = new ForegroundApp();
     const text: string = await this.client.shell('aa dump -l', 20000);
     fg.raw = text;
-    const re: RegExp =
-      /Mission ID #(\d+)[\s\S]*?bundle name \[([^\]]*)\][\s\S]*?(?:main|ability) name \[([^\]]*)\][\s\S]*?state #([A-Za-z_]+)/g;
-    let m: RegExpExecArray | null = re.exec(text);
-    let first: RegExpExecArray | null = null;
+    // 实机格式（每个 mission 一段，main name 在 bundle name 之前）：
+    //   Mission ID #7494  mission name #[#bundle:module:ability] ...
+    //   main name [CalculatorAbility]
+    //   bundle name [com.huawei.hmos.calculator]
+    //   state #FOREGROUND  start time [...]
+    //   app state #FOREGROUND
+    // 必须按段解析，否则会把下一段的 state 安到上一段。
+    const reId: RegExp = /^Mission ID #(\d+)/;
+    const reBundle: RegExp = /bundle name \[([^\]]*)\]/;
+    const reAbility: RegExp = /(?:main|ability) name \[([^\]]*)\]/;
+    const reState: RegExp = /\n\s*state #([A-Za-z_]+)/;
+    const reAppState: RegExp = /app state #([A-Za-z_]+)/;
+    const blocks: string[] = text.split(/(?=Mission ID #)/);
     let bestId: number = -1;
-    while (m !== null) {
-      if (first === null) {
-        first = m;
+    let firstBlock: RegExpExecArray | null = null;
+    for (const b of blocks) {
+      const mId: RegExpExecArray | null = reId.exec(b);
+      const mBundle: RegExpExecArray | null = reBundle.exec(b);
+      if (mId === null || mBundle === null) {
+        continue;
       }
-      if (m[4].indexOf('FOREGROUND') >= 0) {
-        const id: number = parseInt(m[1]);
-        if (id > bestId) {
-          bestId = id;
-          fg.bundle = m[2];
-          fg.ability = m[3];
+      const mAbility: RegExpExecArray | null = reAbility.exec(b);
+      const ability: string = mAbility !== null ? mAbility[1] : '';
+      if (firstBlock === null) {
+        firstBlock = mBundle;
+        if (fg.bundle.length === 0) {
+          fg.bundle = mBundle[1];
+          fg.ability = ability;
         }
       }
-      m = re.exec(text);
+      const mState: RegExpExecArray | null = reState.exec(b);
+      const mApp: RegExpExecArray | null = reAppState.exec(b);
+      const isFg: boolean = (mState !== null && mState[1].indexOf('FOREGROUND') >= 0) ||
+        (mApp !== null && mApp[1].indexOf('FOREGROUND') >= 0);
+      if (isFg) {
+        const id: number = parseInt(mId[1]);
+        if (id > bestId) {
+          bestId = id;
+          fg.bundle = mBundle[1];
+          fg.ability = ability;
+        }
+      }
     }
-    if (fg.bundle.length === 0 && first !== null) {
-      fg.bundle = first[2];
-      fg.ability = first[3];
+    if (fg.bundle.length === 0 && firstBlock !== null) {
+      fg.bundle = firstBlock[1];
     }
     return fg;
   }
@@ -208,8 +231,29 @@ export class Device {
     return out;
   }
 
+  /** 查询应用主 Ability（bm dump 的 mainElementName 形如 bundle.abilityName）；失败返回空串 */
+  async mainAbility(bundle: string): Promise<string> {
+    const dump: string = await this.client.shell('bm dump -n ' + shellQuote(bundle), 20000);
+    const m: RegExpExecArray | null = /"mainElementName":\s*"([^"]+)"/.exec(dump);
+    if (m === null) {
+      return '';
+    }
+    let name: string = m[1];
+    const prefix: string = bundle + '.';
+    if (name.startsWith(prefix)) {
+      name = name.substring(prefix.length);
+    }
+    return name;
+  }
+
   async startApp(bundle: string, ability: string): Promise<string> {
-    const ab: string = ability.length > 0 ? ability : 'EntryAbility';
+    let ab: string = ability;
+    if (ab.length === 0) {
+      ab = await this.mainAbility(bundle);
+    }
+    if (ab.length === 0) {
+      ab = 'EntryAbility';
+    }
     return this.client.shell('aa start -b ' + shellQuote(bundle) + ' -a ' + shellQuote(ab), 20000);
   }
 

@@ -1,8 +1,14 @@
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
+import { http } from '@kit.NetworkKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { preferences } from '@kit.ArkData';
 import { HdcClient, HdcState, errText } from '../hdc/HdcClient';
 import { Device, ForegroundApp, ScreenShot, UiNode } from '../hdc/Device';
 import { HdcAuth } from '../hdc/HdcAuth';
+import { McpServer } from '../hdc/McpServer';
+import { execScriptLine } from '../hdc/Script';
+import { JT_ARR, JT_OBJ, JsonParser, JsonVal } from '../hdc/Json';
 
 const MAX_LOG: number = 400;
 const SAMPLE_SCRIPT: string = '# 每行一条指令：tap/long/double/swipe/back/home/delay/text/start/kill/screen/shell\n' +
@@ -55,9 +61,16 @@ struct Index {
   @State running: boolean = false;
   @State runIndex: number = -1;
   @State trafficText: string = '';
+  @State mcpPortText: string = '8899';
+  @State mcpRunning: boolean = false;
+  @State mcpCode: string = '';
+  @State mcpUrl: string = '';
+  @State mcpStats: string = '';
+  @State mcpCalls: string[] = [];
   private ctx: common.UIAbilityContext | null = null;
   private client: HdcClient = new HdcClient();
   private dev: Device = new Device(this.client);
+  private mcp: McpServer | null = null;
   private stopFlag: boolean = false;
   private downX: number = 0;
   private downY: number = 0;
@@ -69,9 +82,14 @@ struct Index {
   aboutToAppear(): void {
     this.ctx = getContext(this) as common.UIAbilityContext;
     PersistentStorage.persistProp('hdcPort', 0);
+    PersistentStorage.persistProp('mcpPort', 8899);
     const saved: number | undefined = AppStorage.get<number>('hdcPort');
     if (saved !== undefined && saved > 0) {
       this.portText = String(saved);
+    }
+    const savedMcp: number | undefined = AppStorage.get<number>('mcpPort');
+    if (savedMcp !== undefined && savedMcp > 0) {
+      this.mcpPortText = String(savedMcp);
     }
     this.client.onState = (s: HdcState, msg: string) => {
       this.applyState(s, msg);
@@ -84,11 +102,16 @@ struct Index {
     };
     this.client.setHostName('HdcCtl');
     this.log('HdcCtl 就绪。原理：本机 TCP 连接 hdcd（无线调试端口），完成 hdc 握手+RSA 签名鉴权后执行 uitest 指令。');
+    this.initMcp();
   }
 
   aboutToDisappear(): void {
     this.client.disconnect().catch((_e: Error) => {
     });
+    if (this.mcp !== null && this.mcp.running) {
+      this.mcp.stop().catch((_e: Error) => {
+      });
+    }
   }
 
   private applyState(s: HdcState, msg: string): void {
@@ -370,62 +393,181 @@ struct Index {
   }
 
   async execLine(line: string): Promise<void> {
-    const sp: number = line.indexOf(' ');
-    const cmd: string = (sp < 0 ? line : line.substring(0, sp)).toLowerCase();
-    const rest: string = sp < 0 ? '' : line.substring(sp + 1).trim();
-    const nums: number[] = this.parseNums(rest, 6);
-    if (cmd === 'tap' || cmd === 'click') {
-      await this.dev.click(nums[0], nums[1]);
+    await execScriptLine(this.dev, line, (): Promise<void> => this.refreshShot(false));
+  }
+
+  // ---------------- MCP ----------------
+
+  private initMcp(): void {
+    if (this.ctx === null) {
       return;
     }
-    if (cmd === 'long') {
-      await this.dev.longClick(nums[0], nums[1]);
+    this.mcp = new McpServer(this.dev, this.ctx);
+    this.mcp.onLog = (line: string) => {
+      this.log(line);
+      this.refreshMcpState();
+    };
+    this.mcp.ensureConnected = (): Promise<boolean> => this.ensureHdcConnected();
+    try {
+      const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
+      const saved: preferences.ValueType = p.getSync('mcpCode', '');
+      if (typeof saved === 'string' && saved.length === 6) {
+        this.mcpCode = saved;
+      } else {
+        this.mcpCode = this.genCode();
+        p.putSync('mcpCode', this.mcpCode);
+        p.flush();
+      }
+    } catch (e) {
+      this.mcpCode = this.genCode();
+      this.log('MCP 配对码读取失败，使用临时码: ' + errText(e));
+    }
+    this.mcp.setToken(this.mcpCode);
+    this.refreshMcpState();
+  }
+
+  private genCode(): string {
+    return Math.floor(Math.random() * 900000 + 100000).toString();
+  }
+
+  private refreshMcpState(): void {
+    if (this.mcp === null) {
       return;
     }
-    if (cmd === 'double') {
-      await this.dev.doubleClick(nums[0], nums[1]);
+    this.mcpRunning = this.mcp.running;
+    this.mcpUrl = this.mcp.url();
+    this.mcpStats = '请求 ' + this.mcp.reqCount + ' · 工具调用 ' + this.mcp.callCount +
+      (this.mcp.running ? (' · 后台保活 ' + (this.mcp.bgRunning ? '开' : '关')) : '');
+    this.mcpCalls = this.mcp.lastCalls.slice();
+  }
+
+  private async ensureHdcConnected(): Promise<boolean> {
+    if (this.client.isReady()) {
+      return true;
+    }
+    await this.connect();
+    return this.client.isReady();
+  }
+
+  mcpRegenCode(): void {
+    if (this.mcp === null) {
       return;
     }
-    if (cmd === 'swipe') {
-      await this.dev.swipe(nums[0], nums[1], nums[2], nums[3], nums[4] > 0 ? nums[4] : 600);
+    this.mcpCode = this.genCode();
+    this.mcp.setToken(this.mcpCode);
+    try {
+      if (this.ctx !== null) {
+        const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
+        p.putSync('mcpCode', this.mcpCode);
+        p.flush();
+      }
+    } catch (e) {
+      this.log('MCP 配对码保存失败: ' + errText(e));
+    }
+    this.log('MCP 配对码已更新为 ' + this.mcpCode + '（电脑端需同步修改）');
+  }
+
+  private mcpPort(): number {
+    const p: number = parseInt(this.mcpPortText);
+    return isNaN(p) || p < 1024 || p > 65535 ? 8899 : p;
+  }
+
+  mcpToggle(): void {
+    if (this.mcp === null) {
       return;
     }
-    if (cmd === 'back') {
-      await this.dev.keyEvent('Back');
+    const port: number = this.mcpPort();
+    this.mcpPortText = String(port);
+    AppStorage.setOrCreate('mcpPort', port);
+    const self: Index = this;
+    if (this.mcp.running) {
+      this.mcp.stop().then(() => self.refreshMcpState()).catch((e: Error) => {
+        self.log('MCP 停止失败: ' + errText(e));
+      });
       return;
     }
-    if (cmd === 'home') {
-      await this.dev.keyEvent('Home');
+    this.mcp.start(port).then(() => {
+      self.refreshMcpState();
+      return self.ensureHdcConnected();
+    }).catch((e: Error) => {
+      self.log('MCP 启动失败: ' + errText(e));
+      self.refreshMcpState();
+    });
+  }
+
+  copyText(text: string, label: string): void {
+    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setData(data).then(() => {
+      this.getUIContext().getPromptAction().showToast({ message: '已复制' + label });
+      this.log('已复制' + label);
+    }).catch((e: Error) => {
+      this.log('复制失败: ' + e.message);
+    });
+  }
+
+  /** 本机回环自测：initialize → tools/list → tools/call device_info */
+  async mcpSelfTest(): Promise<void> {
+    if (this.mcp === null || !this.mcp.running) {
+      this.log('MCP 自测: 服务未启动');
       return;
     }
-    if (cmd === 'delay') {
-      await sleep(nums[0] > 0 ? nums[0] : 500);
-      return;
+    const base: string = 'http://127.0.0.1:' + this.mcp.port + '/mcp';
+    const hdr: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream',
+      'Authorization': 'Bearer ' + this.mcpCode
+    };
+    const parser: JsonParser = new JsonParser();
+    try {
+      const req1: http.HttpRequest = http.createHttp();
+      const r1: http.HttpResponse = await req1.request(base, {
+        method: http.RequestMethod.POST,
+        header: hdr,
+        extraData: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18",' +
+          '"capabilities":{},"clientInfo":{"name":"hdcctl-selftest","version":"1.0"}}}',
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 5000,
+        readTimeout: 20000
+      });
+      const hdrObj: Record<string, string> = r1.header as Record<string, string>;
+      const sid: string = hdrObj['Mcp-Session-Id'] === undefined ? '' : hdrObj['Mcp-Session-Id'];
+      const j1: JsonVal = parser.parse(String(r1.result));
+      const r1res: JsonVal | null = j1.get('result');
+      const r1info: JsonVal | null = r1res !== null && r1res.type === JT_OBJ ? r1res.get('serverInfo') : null;
+      const serverName: string = r1info !== null && r1info.type === JT_OBJ ? r1info.getStr('name') : '';
+      const toolsResp: http.HttpResponse = await http.createHttp().request(base, {
+        method: http.RequestMethod.POST,
+        header: hdr,
+        extraData: '{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 5000,
+        readTimeout: 20000
+      });
+      const j2: JsonVal = parser.parse(String(toolsResp.result));
+      const tl: JsonVal | null = j2.get('result');
+      const ta: JsonVal | null = tl !== null && tl.type === JT_OBJ ? tl.get('tools') : null;
+      const toolCount: number = ta !== null && ta.type === JT_ARR ? ta.arr.length : 0;
+      const callResp: http.HttpResponse = await http.createHttp().request(base, {
+        method: http.RequestMethod.POST,
+        header: hdr,
+        extraData: '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"device_info","arguments":{}}}',
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 5000,
+        readTimeout: 60000
+      });
+      const j3: JsonVal = parser.parse(String(callResp.result));
+      const res3: JsonVal | null = j3.get('result');
+      const content: JsonVal | null = res3 !== null && res3.type === JT_OBJ ? res3.get('content') : null;
+      const first: JsonVal | null = content !== null && content.type === JT_ARR && content.arr.length > 0 ?
+        content.arr[0] : null;
+      const text: string = first !== null ? first.getStr('text').replace(/\n/g, ' | ') : '(无内容)';
+      this.log('MCP 自测: HTTP ' + r1.responseCode + ' server=' + serverName + ' tools=' + toolCount +
+        ' device_info=' + text.substring(0, 120) + (sid.length > 0 ? ' session=' + sid.substring(0, 12) + '…' : ''));
+      req1.destroy();
+    } catch (e) {
+      this.log('MCP 自测失败: ' + errText(e));
     }
-    if (cmd === 'screen') {
-      await this.refreshShot(false);
-      return;
-    }
-    if (cmd === 'text') {
-      const parts: string[] = rest.split(/\s+/);
-      const text: string = rest.substring(parts[0].length + parts[1].length + 2).replace(/^"|"$/g, '');
-      await this.dev.inputText(parseInt(parts[0]), parseInt(parts[1]), text);
-      return;
-    }
-    if (cmd === 'start') {
-      const parts2: string[] = rest.split(/\s+/);
-      await this.dev.startApp(parts2[0], parts2.length > 1 ? parts2[1] : '');
-      return;
-    }
-    if (cmd === 'kill') {
-      await this.dev.stopApp(rest);
-      return;
-    }
-    if (cmd === 'shell') {
-      await this.dev.raw().shell(rest, 60000);
-      return;
-    }
-    throw new Error('未知指令 ' + cmd);
+    this.refreshMcpState();
   }
 
   // ---------------- 密钥 ----------------
@@ -706,6 +848,146 @@ struct Index {
   }
 
   @Builder
+  McpTab() {
+    Scroll() {
+      Column({ space: 8 }) {
+        Text('MCP 服务')
+          .fontSize(18).fontColor('#FFFFFF').fontWeight(FontWeight.Bold).width('100%')
+        Text('让电脑上的 AI 智能体（DeepSeek Harness / Claude Code / Cursor / Cherry Studio 等 MCP 客户端）' +
+          '通过局域网连接这台手机，用工具截屏、点击、滑动、按键、读控件树、启停应用、执行脚本。' +
+          '对应大圣自动点击器的“我的电脑 / MCP”能力，但走标准 MCP 协议，无需安装专有插件。')
+          .fontSize(11).fontColor('#9E9E9E').width('100%')
+        Row({ space: 8 }) {
+          Text('端口').fontSize(12).fontColor('#BDBDBD')
+          TextInput({ text: this.mcpPortText })
+            .type(InputType.Number)
+            .fontSize(13)
+            .height(34)
+            .width(100)
+            .backgroundColor('#1E2126')
+            .fontColor('#FFFFFF')
+            .onChange((v: string) => {
+              this.mcpPortText = v;
+            })
+          Button(this.mcpRunning ? '停止服务' : '启动服务', { type: ButtonType.Normal, stateEffect: true })
+            .fontSize(13)
+            .height(34)
+            .backgroundColor(this.mcpRunning ? '#E53935' : '#2E8BFC')
+            .borderRadius(8)
+            .padding({ left: 12, right: 12 })
+            .enabled(!this.busy)
+            .opacity(this.busy ? 0.5 : 1)
+            .onClick(() => {
+              this.mcpToggle();
+            })
+          Blank()
+          Text(this.mcpStats).fontSize(11).fontColor('#7F8C8D')
+        }
+        .width('100%')
+
+        if (this.mcpRunning) {
+          Column({ space: 6 }) {
+            Text('端点（Endpoint）').fontSize(11).fontColor('#7F8C8D').width('100%')
+            Text(this.mcpUrl).fontSize(14).fontColor('#4FC3F7').fontFamily('monospace').width('100%')
+              .copyOption(CopyOptions.LocalDevice)
+            Row({ space: 8 }) {
+              Text('配对码').fontSize(11).fontColor('#7F8C8D')
+              Text(this.mcpCode).fontSize(22).fontColor('#FFD54F').fontFamily('monospace').fontWeight(FontWeight.Bold)
+                .letterSpacing(2)
+              Blank()
+              this.Btn('重新生成', () => {
+                this.mcpRegenCode();
+              }, '#546E7A')
+            }
+            .width('100%')
+            Text('电脑端请求需带请求头  Authorization: Bearer ' + this.mcpCode + '（也可用 ?token=' + this.mcpCode + '）')
+              .fontSize(10).fontColor('#757575').width('100%')
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor('#1A1D23')
+          .borderRadius(8)
+
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+            Button('复制 Claude Code 命令', { type: ButtonType.Normal, stateEffect: true })
+              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                if (this.mcp !== null) {
+                  this.copyText(this.mcp.claudeCmd(), ' Claude Code 命令');
+                }
+              })
+            Button('复制 JSON 配置', { type: ButtonType.Normal, stateEffect: true })
+              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                if (this.mcp !== null) {
+                  this.copyText(this.mcp.clientJson(), ' JSON 配置');
+                }
+              })
+            Button('复制 Harness YAML', { type: ButtonType.Normal, stateEffect: true })
+              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                if (this.mcp !== null) {
+                  this.copyText(this.mcp.harnessYaml(), ' Harness YAML');
+                }
+              })
+            Button('复制端点', { type: ButtonType.Normal, stateEffect: true })
+              .fontSize(12).height(32).backgroundColor('#455A64').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                this.copyText(this.mcpUrl, '端点');
+              })
+          }
+          .width('100%')
+
+          Column({ space: 4 }) {
+            Text('接入方法').fontSize(12).fontColor('#BDBDBD').width('100%')
+            Text('• Claude Code：终端执行上面复制的命令，然后 /mcp 查看 hdcctl 工具\n' +
+              '• DeepSeek Harness：插件管理安装 dsh-mcp-center，再在配置中加入复制的 YAML，重启 Harness\n' +
+              '• Cursor / Cherry Studio / Claude Desktop：设置 → MCP → 新建，类型 HTTP/Streamable HTTP，' +
+              '粘贴端点 URL，请求头 Authorization = Bearer ' + this.mcpCode + '\n' +
+              '• 电脑与手机须在同一 Wi‑Fi；手机通知栏会常驻“HdcCtl 正在传输数据”以保持后台不被冻结')
+              .fontSize(10).fontColor('#9E9E9E').width('100%')
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor('#1A1D23')
+          .borderRadius(8)
+
+          Row({ space: 8 }) {
+            this.Btn('本机自测', () => {
+              this.mcpSelfTest();
+            }, '#00897B')
+            Text('自测会在手机本机走一遍 initialize → tools/list → device_info，结果见日志页')
+              .fontSize(10).fontColor('#757575').layoutWeight(1)
+          }
+          .width('100%')
+
+          this.SectionTitle('最近调用')
+          if (this.mcpCalls.length === 0) {
+            Text('暂无调用').fontSize(11).fontColor('#555555').width('100%')
+          }
+          ForEach(this.mcpCalls, (line: string) => {
+            Text(line).fontSize(11).fontColor(line.indexOf('✗') >= 0 ? '#FF8A80' : '#CFCFCF')
+              .fontFamily('monospace').width('100%')
+          }, (line: string, idx: number) => idx.toString() + '_' + line)
+        } else {
+          Text('未启动。点“启动服务”后，电脑端按上面三种方式之一接入。')
+            .fontSize(11).fontColor('#757575').width('100%')
+          this.SectionTitle('可用工具（16 个）')
+          Text('screenshot 截屏 · get_ui_tree 控件树 · device_info 设备信息 · tap 点击 · long_press 长按 · ' +
+            'double_tap 双击 · swipe 滑动 · press_key 按键(Back/Home) · input_text 输入文本 · list_apps 应用列表 · ' +
+            'launch_app 启动 · stop_app 停止 · current_app 前台应用 · run_script 步骤脚本 · wait 等待 · shell 命令')
+            .fontSize(10).fontColor('#9E9E9E').width('100%')
+        }
+      }
+      .padding(12)
+      .width('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#121418')
+  }
+
+  @Builder
   LogTab() {
     List({ scroller: this.scor, space: 2 }) {
       ListItem() {
@@ -826,6 +1108,11 @@ struct Index {
           this.ScriptTab()
         }
         .tabBar('脚本')
+
+        TabContent() {
+          this.McpTab()
+        }
+        .tabBar('MCP')
 
         TabContent() {
           this.LogTab()
