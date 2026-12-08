@@ -3,52 +3,97 @@
 #   .\build.ps1                 仅构建（输出 entry-default-unsigned.hap）
 #   .\build.ps1 -Sign           构建并用 signing\hdcctl.cer + hdcctl.p7b 签名
 #   .\build.ps1 -Install        签名后通过 hdc 安装到手机（需先 hdc tconn <手机IP:端口> 或 USB 连接）
+#   .\build.ps1 -Install -Device '127.0.0.1:5555'   指定模拟器或设备
+#   .\build.ps1 -Install -Unsigned -Device '127.0.0.1:5555'   模拟器安装未签名包
+#   .\build.ps1 -DevEcoHome 'D:\Program Files\Huawei\DevEco Studio'
 param(
   [switch]$Sign,
   [switch]$Install,
+  [switch]$Unsigned,
   [string]$Phone = '192.168.5.6',
-  [int]$Port = 0
+  [int]$Port = 0,
+  [string]$Device = '',
+  [string]$DevEcoHome = $env:DEVECO_STUDIO_HOME,
+  [string]$SdkHome = $env:DEVECO_SDK_HOME,
+  [string]$JavaHome = $env:JAVA_HOME
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Sign -and $Unsigned) { throw '-Sign 与 -Unsigned 不能同时使用。' }
 $root   = Split-Path -Parent $MyInvocation.MyCommand.Path
-$clt    = 'D:\Programs\DevEco\command-line-tools'
-$java   = 'D:\Program Files\Java\jdk-21'
-$env:DEVECO_SDK_HOME = "$clt\sdk"
-$env:JAVA_HOME = $java
-$env:PATH = "$java\bin;$clt\tool\node;C:\Windows\System32;$clt\bin;$clt\sdk\default\openharmony\toolchains;" + $env:PATH
+function Find-Tool([string[]]$Candidates, [string]$Description) {
+  foreach ($candidate in $Candidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+      return (Resolve-Path -LiteralPath $candidate).Path
+    }
+  }
+  throw "找不到 $Description，请通过 -DevEcoHome / -SdkHome / -JavaHome 指定工具路径。"
+}
+
+$hvigorOnPath = Get-Command hvigorw.bat -ErrorAction SilentlyContinue
+$hvigorCandidates = @()
+if ($DevEcoHome) {
+  $hvigorCandidates += "$DevEcoHome\tools\hvigor\bin\hvigorw.bat", "$DevEcoHome\bin\hvigorw.bat"
+}
+if ($hvigorOnPath) { $hvigorCandidates += $hvigorOnPath.Source }
+$hvigorCandidates += 'D:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat',
+  'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat',
+  'D:\Programs\DevEco\command-line-tools\bin\hvigorw.bat'
+$hvigor = Find-Tool $hvigorCandidates 'hvigorw.bat'
+# Studio: tools/hvigor/bin/hvigorw.bat；独立命令行工具: bin/hvigorw.bat。
+$toolRoot = Split-Path (Split-Path $hvigor -Parent) -Parent
+if ((Split-Path $toolRoot -Leaf) -eq 'hvigor') {
+  $toolRoot = Split-Path (Split-Path $toolRoot -Parent) -Parent
+}
+if (-not $SdkHome) { $SdkHome = Join-Path $toolRoot 'sdk' }
+$hdc = Find-Tool @("$SdkHome\default\openharmony\toolchains\hdc.exe") 'SDK hdc.exe'
+$javaCandidates = @()
+if ($JavaHome) { $javaCandidates += "$JavaHome\bin\java.exe" }
+$javaCandidates += "$toolRoot\jbr\bin\java.exe"
+$javaOnPath = Get-Command java.exe -ErrorAction SilentlyContinue
+if ($javaOnPath) { $javaCandidates += $javaOnPath.Source }
+$javaExe = Find-Tool $javaCandidates 'Java'
+$env:DEVECO_SDK_HOME = $SdkHome
+$env:JAVA_HOME = Split-Path (Split-Path $javaExe -Parent) -Parent
+$env:PATH = "$(Split-Path $javaExe -Parent);$toolRoot\tools\node;$toolRoot\tool\node;$(Split-Path $hdc -Parent);" + $env:PATH
+$deviceArgs = @()
+if ($Device) { $deviceArgs = @('-t', $Device) }
 
 if ($Port -gt 0) {
   Write-Host ">> hdc tconn ${Phone}:$Port"
-  & "$clt\sdk\default\openharmony\toolchains\hdc.exe" tconn "${Phone}:$Port"
+  & $hdc tconn "${Phone}:$Port"
+  if ($LASTEXITCODE -ne 0) { throw '连接设备失败' }
+  if (-not $Device) { $deviceArgs = @('-t', "${Phone}:$Port") }
 }
 
 Push-Location $root
 try {
   Write-Host '>> hvigorw assembleHap'
-  & "$clt\bin\hvigorw.bat" assembleHap --mode module -p product=default --no-daemon
+  & $hvigor assembleHap --mode module -p product=default --no-daemon
   if ($LASTEXITCODE -ne 0) { throw "hvigor 构建失败" }
 
-  $unsigned = Join-Path $root 'entry\build\default\outputs\default\entry-default-unsigned.hap'
+  $unsignedHap = Join-Path $root 'entry\build\default\outputs\default\entry-default-unsigned.hap'
   $signed   = Join-Path $root 'HdcCtl-signed.hap'
-  if ($Sign -or $Install) {
+  if ($Sign -or ($Install -and -not $Unsigned)) {
     $cer = Join-Path $root 'signing\hdcctl_debug.cer'
     $p7b = Join-Path $root 'signing\hdcctl_debug_profile.p7b'
     $p12 = Join-Path $root 'signing\hdcctl.p12'
     foreach ($f in @($cer, $p7b, $p12)) { if (-not (Test-Path $f)) { throw "缺少签名材料 $f" } }
     Write-Host '>> hap-sign-tool sign-app'
-    $jar = "$clt\sdk\default\openharmony\toolchains\lib\hap-sign-tool.jar"
-    & java -jar $jar sign-app -mode localSign -keyAlias hdcctl -keyPwd HdcCtl123456 -appCertFile $cer `
-      -profileFile $p7b -inFile $unsigned -signAlg SHA256withECDSA -keystoreFile $p12 `
+    $jar = Find-Tool @("$SdkHome\default\openharmony\toolchains\lib\hap-sign-tool.jar") 'hap-sign-tool.jar'
+    & $javaExe -jar $jar sign-app -mode localSign -keyAlias hdcctl -keyPwd HdcCtl123456 -appCertFile $cer `
+      -profileFile $p7b -inFile $unsignedHap -signAlg SHA256withECDSA -keystoreFile $p12 `
       -keystorePwd HdcCtl123456 -outFile $signed -signCode 1
     if ($LASTEXITCODE -ne 0) { throw "签名失败" }
     Write-Host ">> 已签名: $signed"
   }
   if ($Install) {
+    $installHap = if ($Unsigned) { $unsignedHap } else { $signed }
     Write-Host ">> hdc install"
-    & "$clt\sdk\default\openharmony\toolchains\hdc.exe" install -r $signed
+    & $hdc @deviceArgs install -r $installHap
     if ($LASTEXITCODE -ne 0) { throw "安装失败" }
-    & "$clt\sdk\default\openharmony\toolchains\hdc.exe" shell aa start -a EntryAbility -b com.gtc.hdcctl
+    & $hdc @deviceArgs shell aa start -a EntryAbility -b com.gtc.hdcctl
+    if ($LASTEXITCODE -ne 0) { throw '启动应用失败' }
   }
 } finally {
   Pop-Location

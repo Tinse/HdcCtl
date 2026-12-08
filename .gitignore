@@ -35,3 +35,6 @@ oh-package-lock.json5
 !**/resources/**/*.png
 dbg_layout.json
 dbg_*.json
+
+# Python regression-test caches
+__pycache__/

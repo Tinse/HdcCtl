@@ -1,3 +1,5 @@
+import { ScriptWorkspace } from '../components/ScriptWorkspace';
+import { LengthMetrics } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
@@ -51,8 +53,11 @@ function sleep(ms: number): Promise<void> {
 @Component
 struct Index {
   @State portText: string = '';
-  @State statusText: string = '未连接（请先在手机 开发人员选项 打开“无线调试”，填入端口）';
-  @State statusColor: string = '#FF9800';
+  @State statusText: string = '开启无线调试后，输入端口即可连接';
+  @State connected: boolean = false;
+  @State selectedTab: number = 0;
+  @State showTools: boolean = false;
+  @State statusColor: string = '#EAC58A';
   @State logLines: string[] = [];
   @State pixelMap: image.PixelMap | null = null;
   @State imgW: number = 0;
@@ -148,12 +153,13 @@ struct Index {
 
   private applyState(s: HdcState, msg: string): void {
     this.statusText = msg;
+    this.connected = s === HdcState.Ready;
     if (s === HdcState.Ready) {
-      this.statusColor = '#4CD964';
+      this.statusColor = '#72DCC6';
     } else if (s === HdcState.Error) {
-      this.statusColor = '#FF5252';
+      this.statusColor = '#F3A998';
     } else {
-      this.statusColor = '#FF9800';
+      this.statusColor = '#EAC58A';
     }
     this.log('状态: ' + msg);
   }
@@ -193,6 +199,9 @@ struct Index {
   async connect(): Promise<void> {
     const port: number = parseInt(this.portText);
     if (isNaN(port) || port <= 0 || port > 65535) {
+      this.statusText = '请输入有效端口（1–65535）';
+      this.statusColor = '#F3A998';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusText });
       this.log('端口无效，请输入“无线调试”界面显示的端口');
       return;
     }
@@ -502,7 +511,7 @@ struct Index {
     this.aiKeySet = key.length > 0;
     this.aiStatus = this.aiKeySet
       ? ('就绪 · ' + this.agent.cfg.model + (modelSupportsVision(this.agent.cfg.model) ? ' · 可看图' : ' · 仅文字'))
-      : '未配置 API Key（点右上角「API 配置」）';
+      : '未配置 API Key（点击右上角「配置」）';
     if (save && this.ctx !== null) {
       try {
         const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
@@ -632,12 +641,8 @@ struct Index {
     this.aiStatus = '思考中…';
     this.aiScroll();
     const ag: AiAgent = this.agent;
-    this.ensureHdcConnected().then((ok: boolean) => {
-      if (!ok) {
-        self.log('[AI] hdc 未连接，工具调用将失败（仍可纯聊天）');
-      }
-      return ag.send(text);
-    }).catch((e: Error) => {
+    // Device tools connect on demand; chat and script-library tools work offline.
+    ag.send(text).catch((e: Error) => {
       self.aiRunning = false;
       self.aiStatus = '出错: ' + errText(e);
       self.log('[AI] ' + self.aiStatus);
@@ -727,7 +732,6 @@ struct Index {
     }
     this.mcp.start(port).then(() => {
       self.refreshMcpState();
-      return self.ensureHdcConnected();
     }).catch((e: Error) => {
       self.log('MCP 启动失败: ' + errText(e));
       self.refreshMcpState();
@@ -818,13 +822,13 @@ struct Index {
       alignment: DialogAlignment.Center,
       primaryButton: {
         value: '取消',
-        fontColor: '#4CD964',
+        fontColor: '#72DCC6',
         action: () => {
         }
       },
       secondaryButton: {
         value: '重置',
-        fontColor: '#FF5252',
+        fontColor: '#F3A998',
         action: () => {
           if (this.ctx !== null) {
             HdcAuth.resetKey(this.ctx);
@@ -843,27 +847,30 @@ struct Index {
   }
 
   @Builder
-  Btn(label: string, action: () => void, color: string = '#2E8BFC') {
+  Btn(label: string, action: () => void, color: string = '#247D74') {
     Button(label, { type: ButtonType.Normal, stateEffect: true })
       .fontSize(13)
-      .height(34)
+      .fontColor('#F2F7FB')
+      .height(44)
       .backgroundColor(color)
-      .borderRadius(8)
-      .padding({ left: 12, right: 12 })
-      .enabled(!this.busy)
-      .opacity(this.busy ? 0.5 : 1)
+      .borderRadius(12)
+      .padding({ left: 10, right: 10 })
+      .enabled(!this.busy && (this.selectedTab > 1 || this.connected))
+      .opacity(this.busy ? 0.7 : 1)
       .onClick(action)
   }
 
   @Builder
   SectionTitle(title: string) {
-    Text(title).fontSize(12).fontColor('#7F8C8D').margin({ top: 14, bottom: 6 }).width('100%')
+    Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#EDF3F8')
+      .margin({ top: 18, bottom: 8 }).width('100%')
   }
 
   @Builder
   ScreenTab() {
     Scroll() {
       Column({ space: 8 }) {
+        this.PageHeading('设备屏幕', '查看屏幕，轻触即可操作')
         // 截图预览
         Stack({ alignContent: Alignment.Center }) {
           if (this.pixelMap !== null) {
@@ -875,48 +882,53 @@ struct Index {
                 this.onImageTouch(e);
               })
           } else {
-            Column() {
-              Text('暂无截图').fontColor('#555555').fontSize(14)
-              Text('连接后自动截屏；点图片=点击，拖动=滑动').fontColor('#444444').fontSize(11).margin({ top: 6 })
+            Column({ space: 10 }) {
+              Image($r('app.media.nav_screen')).width(44).height(44).opacity(0.9)
+              Text(this.connected ? '准备查看屏幕' : '连接你的设备').fontColor('#EDF3F8').fontSize(20).fontWeight(FontWeight.Medium)
+              Text(this.connected ? '轻点「截图」获取当前画面' : '设置 → 开发人员选项 → 无线调试')
+                .fontColor('#A8B7C7').fontSize(12)
+              Text(this.connected ? '支持点击与拖动映射' : '输入 IP 地址冒号后的端口号')
+                .fontColor('#72DCC6').fontSize(12)
             }
+            .padding(16)
           }
           if (this.busy || this.running) {
-            LoadingProgress().width(36).height(36).color('#4CD964')
+            LoadingProgress().width(36).height(44).color('#72DCC6')
           }
         }
         .width('100%')
-        .height(400)
-        .backgroundColor('#000000')
+        .height(this.pixelMap === null ? 208 : 360)
+        .backgroundColor('#17222E')
+        .border({ width: 1, color: '#2B3C4D' })
         .borderRadius(10)
         .onAreaChange((_o: Area, n: Area) => {
           this.compW = Number(n.width);
           this.compH = Number(n.height);
         })
 
-        Row({ space: 8 }) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(8) } }) {
           this.Btn('截图', () => {
             this.refreshShot();
           })
           this.Btn('返回', () => {
             this.doKey('Back');
-          }, '#5E35B1')
+          }, '#28394B')
           this.Btn('主页', () => {
             this.doKey('Home');
-          }, '#5E35B1')
+          }, '#28394B')
           this.Btn('UI树', () => {
             this.loadUiTree();
-          }, '#00897B')
+          }, '#28394B')
           this.Btn('前台', () => {
             this.loadFg();
-          }, '#00897B')
+          }, '#28394B')
         }
         .width('100%')
-        .justifyContent(FlexAlign.SpaceBetween)
 
         Row({ space: 8 }) {
           Text('触控映射').fontSize(12).fontColor('#AAAAAA')
           Toggle({ type: ToggleType.Switch, isOn: this.touchMap })
-            .selectedColor('#4CD964')
+            .selectedColor('#72DCC6')
             .onChange((on: boolean) => {
               this.touchMap = on;
             })
@@ -927,14 +939,20 @@ struct Index {
 
         this.SectionTitle('坐标操作')
         Row({ space: 8 }) {
-          TextInput({ text: this.xText, placeholder: 'X' }).type(InputType.Number).layoutWeight(1).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
+          Text('X 坐标').fontSize(12).fontColor('#98AABD').layoutWeight(1)
+          Text('Y 坐标').fontSize(12).fontColor('#98AABD').layoutWeight(1)
+        }.width('100%')
+        Row({ space: 8 }) {
+          TextInput({ text: this.xText, placeholder: 'X' }).type(InputType.Number).layoutWeight(1).height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD').onChange((s: string) => {
             this.xText = s;
           })
-          TextInput({ text: this.yText, placeholder: 'Y' }).type(InputType.Number).layoutWeight(1).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
+          TextInput({ text: this.yText, placeholder: 'Y' }).type(InputType.Number).layoutWeight(1).height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD').onChange((s: string) => {
             this.yText = s;
           })
+        }.width('100%')
+        Row({ space: 8 }) {
           this.Btn('点击', () => {
             this.doClick();
           })
@@ -948,24 +966,24 @@ struct Index {
         .width('100%')
 
         Row({ space: 8 }) {
-          TextInput({ text: this.swipeText, placeholder: 'x1 y1 x2 y2 速度' }).layoutWeight(1).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
+          TextInput({ text: this.swipeText, placeholder: 'x1 y1 x2 y2 速度' }).layoutWeight(1).height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD').onChange((s: string) => {
             this.swipeText = s;
           })
           this.Btn('滑动', () => {
             this.doSwipe();
-          }, '#F57C00')
+          }, '#28394B')
         }
         .width('100%')
 
         this.SectionTitle('应用')
-        Row({ space: 8 }) {
-          TextInput({ text: this.bundleText, placeholder: 'bundleName' }).layoutWeight(2).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
+        Column({ space: 8 }) {
+          TextInput({ text: this.bundleText, placeholder: 'bundleName' }).width('100%').height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD').onChange((s: string) => {
             this.bundleText = s;
           })
-          TextInput({ text: this.abilityText, placeholder: 'ability' }).layoutWeight(1).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
+          TextInput({ text: this.abilityText, placeholder: 'ability' }).width('100%').height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD').onChange((s: string) => {
             this.abilityText = s;
           })
         }
@@ -973,21 +991,21 @@ struct Index {
         Row({ space: 8 }) {
           this.Btn('启动', () => {
             this.doStart();
-          }, '#43A047')
+          }, '#247D74')
           this.Btn('停止', () => {
             this.doStop();
-          }, '#E53935')
+          }, '#8D4048')
           this.Btn('应用列表', () => {
             this.loadApps();
-          }, '#00897B')
+          }, '#28394B')
           this.Btn('设备信息', () => {
             this.loadInfo();
-          }, '#00897B')
+          }, '#28394B')
         }
         .width('100%')
 
         if (this.fgText.length > 0) {
-          Text('前台: ' + this.fgText).fontSize(12).fontColor('#4FC3F7').width('100%')
+          Text('前台: ' + this.fgText).fontSize(12).fontColor('#72DCC6').width('100%')
         }
 
         if (this.uiNodes.length > 0) {
@@ -997,12 +1015,12 @@ struct Index {
             (n.key.length > 0 ? ' @' + n.key : '') + (n.clickable ? ' ●' : '') +
             (n.text.length > 0 ? '  "' + n.text.substring(0, 40) + '"' : '') +
             '  (' + n.x1 + ',' + n.y1 + ')-(' + n.x2 + ',' + n.y2 + ')')
-              .fontSize(11)
-              .fontColor(n.clickable ? '#E0E0E0' : '#9E9E9E')
+              .fontSize(12)
+              .fontColor(n.clickable ? '#E0E0E0' : '#A8B7C7')
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .padding(6)
-              .backgroundColor('#1A1D23')
+              .backgroundColor('#17222E')
               .borderRadius(6)
               .width('100%')
               .onClick(() => {
@@ -1015,14 +1033,14 @@ struct Index {
         if (this.apps.length > 0) {
           this.SectionTitle('应用列表 ' + this.apps.length)
           ForEach(this.apps.slice(0, 300), (a: string) => {
-            Text(a).fontSize(11).fontColor('#BDBDBD').padding(4).width('100%').onClick(() => {
+            Text(a).fontSize(12).fontColor('#B9C7D5').padding(4).width('100%').onClick(() => {
               this.bundleText = a;
               this.abilityText = 'EntryAbility';
             })
           }, (a: string) => a)
         }
       }
-      .padding(12)
+      .padding(20)
       .width('100%')
     }
     .width('100%')
@@ -1034,143 +1052,114 @@ struct Index {
   ScriptTab() {
     Scroll() {
       Column({ space: 8 }) {
+        this.PageHeading('自动化脚本', '编写、保存，随时再次运行')
+        ScriptWorkspace({
+          scriptText: $scriptText,
+          running: this.running,
+          connected: this.connected,
+          busy: this.busy,
+          runIndex: this.runIndex,
+          onRun: () => { this.runScript(); },
+          onStop: () => { this.stopFlag = true; }
+        })
         this.SectionTitle('Shell 命令')
         Row({ space: 8 }) {
-          TextInput({ text: this.cmdText, placeholder: '任意 hdc shell 命令' }).layoutWeight(1).height(36)
-            .backgroundColor('#1E2229').fontColor('#FFFFFF').onChange((s: string) => {
-            this.cmdText = s;
-          })
-          this.Btn('执行', () => {
-            this.doShell();
-          })
-        }
-        .width('100%')
-
-        this.SectionTitle('步骤脚本（每行一条指令）')
-        TextArea({ text: this.scriptText, placeholder: 'tap 100 200' })
-          .fontSize(12)
-          .fontColor('#E0E0E0')
-          .backgroundColor('#1A1D23')
-          .borderRadius(8)
-          .height(300)
-          .width('100%')
-          .onChange((s: string) => {
-            this.scriptText = s;
-          })
-        Text('指令: tap x y | long x y | double x y | swipe x1 y1 x2 y2 [速度] | back | home | delay ms | ' +
-        'text x y "文本" | start bundle ability | kill bundle | screen | shell 命令')
-          .fontSize(11).fontColor('#7F8C8D').width('100%')
+          TextInput({ text: this.cmdText, placeholder: '任意 hdc shell 命令' }).layoutWeight(1).height(44)
+            .backgroundColor('#202E3D').fontColor('#FFFFFF').placeholderColor('#98AABD')
+            .onChange((s: string) => { this.cmdText = s; })
+          this.Btn('执行', () => { this.doShell(); })
+        }.width('100%')
         Row({ space: 8 }) {
-          this.Btn(this.running ? '运行中… 第' + (this.runIndex + 1) + '行' : '运行脚本', () => {
-            if (!this.running) {
-              this.runScript();
-            }
-          }, '#43A047')
-          this.Btn('停止', () => {
-            this.stopFlag = true;
-          }, '#E53935')
-          this.Btn('截屏', () => {
-            this.refreshShot();
-          })
-          this.Btn('UI树', () => {
-            this.loadUiTree();
-          }, '#00897B')
-        }
-        .width('100%')
-      }
-      .padding(12)
-      .width('100%')
-    }
-    .width('100%')
-    .height('100%')
-    .scrollBar(BarState.Auto)
+          this.Btn('截屏', () => { this.refreshShot(); })
+          this.Btn('UI树', () => { this.loadUiTree(); }, '#28394B')
+        }.width('100%')
+      }.padding(20).width('100%')
+    }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Auto)
   }
 
   @Builder
   McpTab() {
     Scroll() {
       Column({ space: 8 }) {
-        Text('MCP 服务')
-          .fontSize(18).fontColor('#FFFFFF').fontWeight(FontWeight.Bold).width('100%')
-        Text('让电脑上的 AI 智能体（DeepSeek Harness / Claude Code / Cursor / Cherry Studio 等 MCP 客户端）' +
-          '通过局域网连接这台手机，用工具截屏、点击、滑动、按键、读控件树、启停应用、执行脚本。' +
-          '对应大圣自动点击器的“我的电脑 / MCP”能力，但走标准 MCP 协议，无需安装专有插件。')
-          .fontSize(11).fontColor('#9E9E9E').width('100%')
+        this.PageHeading('连接电脑 AI', 'MCP · 让电脑上的智能体操作这台设备')
+        Text('与电脑连接同一 Wi-Fi，启动服务后复制接入配置。')
+          .fontSize(13).fontColor('#A8B7C7').width('100%').margin({ bottom: 12 })
         Row({ space: 8 }) {
-          Text('端口').fontSize(12).fontColor('#BDBDBD')
+          Text('端口').fontSize(12).fontColor('#B9C7D5')
           TextInput({ text: this.mcpPortText })
             .type(InputType.Number)
             .fontSize(13)
-            .height(34)
+            .height(44)
             .width(100)
-            .backgroundColor('#1E2126')
+            .backgroundColor('#202E3D')
             .fontColor('#FFFFFF')
             .onChange((v: string) => {
               this.mcpPortText = v;
             })
           Button(this.mcpRunning ? '停止服务' : '启动服务', { type: ButtonType.Normal, stateEffect: true })
             .fontSize(13)
-            .height(34)
-            .backgroundColor(this.mcpRunning ? '#E53935' : '#2E8BFC')
-            .borderRadius(8)
+            .height(44)
+            .backgroundColor(this.mcpRunning ? '#8D4048' : '#247D74')
+            .borderRadius(12)
             .padding({ left: 12, right: 12 })
             .enabled(!this.busy)
             .opacity(this.busy ? 0.5 : 1)
             .onClick(() => {
               this.mcpToggle();
             })
-          Blank()
-          Text(this.mcpStats).fontSize(11).fontColor('#7F8C8D')
+
         }
         .width('100%')
 
+        Text(this.mcpRunning ? '● 服务运行中  ·  ' + this.mcpStats : '○ 服务未启动')
+          .fontSize(12).fontColor(this.mcpRunning ? '#72DCC6' : '#98AABD').width('100%').margin({ top: 8, bottom: 12 })
         if (this.mcpRunning) {
           Column({ space: 6 }) {
-            Text('端点（Endpoint）').fontSize(11).fontColor('#7F8C8D').width('100%')
-            Text(this.mcpUrl).fontSize(14).fontColor('#4FC3F7').fontFamily('monospace').width('100%')
+            Text('端点（Endpoint）').fontSize(12).fontColor('#98AABD').width('100%')
+            Text(this.mcpUrl).fontSize(14).fontColor('#72DCC6').fontFamily('monospace').width('100%')
               .copyOption(CopyOptions.LocalDevice)
             Row({ space: 8 }) {
-              Text('配对码').fontSize(11).fontColor('#7F8C8D')
+              Text('配对码').fontSize(12).fontColor('#98AABD')
               Text(this.mcpCode).fontSize(22).fontColor('#FFD54F').fontFamily('monospace').fontWeight(FontWeight.Bold)
                 .letterSpacing(2)
               Blank()
               this.Btn('重新生成', () => {
                 this.mcpRegenCode();
-              }, '#546E7A')
+              }, '#28394B')
             }
             .width('100%')
             Text('电脑端请求需带请求头  Authorization: Bearer ' + this.mcpCode + '（也可用 ?token=' + this.mcpCode + '）')
-              .fontSize(10).fontColor('#757575').width('100%')
+              .fontSize(12).fontColor('#98AABD').width('100%')
           }
           .width('100%')
           .padding(10)
-          .backgroundColor('#1A1D23')
-          .borderRadius(8)
+          .backgroundColor('#17222E')
+          .borderRadius(12)
 
           Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
             Button('复制 Claude Code 命令', { type: ButtonType.Normal, stateEffect: true })
-              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .fontSize(12).height(44).backgroundColor('#28394B').borderRadius(12).margin({ right: 8, bottom: 8 })
               .onClick(() => {
                 if (this.mcp !== null) {
                   this.copyText(this.mcp.claudeCmd(), ' Claude Code 命令');
                 }
               })
             Button('复制 JSON 配置', { type: ButtonType.Normal, stateEffect: true })
-              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .fontSize(12).height(44).backgroundColor('#28394B').borderRadius(12).margin({ right: 8, bottom: 8 })
               .onClick(() => {
                 if (this.mcp !== null) {
                   this.copyText(this.mcp.clientJson(), ' JSON 配置');
                 }
               })
             Button('复制 Harness YAML', { type: ButtonType.Normal, stateEffect: true })
-              .fontSize(12).height(32).backgroundColor('#D97706').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .fontSize(12).height(44).backgroundColor('#28394B').borderRadius(12).margin({ right: 8, bottom: 8 })
               .onClick(() => {
                 if (this.mcp !== null) {
                   this.copyText(this.mcp.harnessYaml(), ' Harness YAML');
                 }
               })
             Button('复制端点', { type: ButtonType.Normal, stateEffect: true })
-              .fontSize(12).height(32).backgroundColor('#455A64').borderRadius(8).margin({ right: 8, bottom: 8 })
+              .fontSize(12).height(44).backgroundColor('#28394B').borderRadius(12).margin({ right: 8, bottom: 8 })
               .onClick(() => {
                 this.copyText(this.mcpUrl, '端点');
               })
@@ -1178,120 +1167,124 @@ struct Index {
           .width('100%')
 
           Column({ space: 4 }) {
-            Text('接入方法').fontSize(12).fontColor('#BDBDBD').width('100%')
+            Text('接入方法').fontSize(12).fontColor('#B9C7D5').width('100%')
             Text('• Claude Code：终端执行上面复制的命令，然后 /mcp 查看 hdcctl 工具\n' +
               '• DeepSeek Harness：插件管理安装 dsh-mcp-center，再在配置中加入复制的 YAML，重启 Harness\n' +
               '• Cursor / Cherry Studio / Claude Desktop：设置 → MCP → 新建，类型 HTTP/Streamable HTTP，' +
               '粘贴端点 URL，请求头 Authorization = Bearer ' + this.mcpCode + '\n' +
               '• 电脑与手机须在同一 Wi‑Fi；手机通知栏会常驻“HdcCtl 正在传输数据”以保持后台不被冻结')
-              .fontSize(10).fontColor('#9E9E9E').width('100%')
+              .fontSize(12).fontColor('#A8B7C7').width('100%')
           }
           .width('100%')
           .padding(10)
-          .backgroundColor('#1A1D23')
-          .borderRadius(8)
+          .backgroundColor('#17222E')
+          .borderRadius(12)
 
           Row({ space: 8 }) {
             this.Btn('本机自测', () => {
               this.mcpSelfTest();
-            }, '#00897B')
+            }, '#28394B')
             Text('自测会在手机本机走一遍 initialize → tools/list → device_info，结果见日志页')
-              .fontSize(10).fontColor('#757575').layoutWeight(1)
+              .fontSize(12).fontColor('#98AABD').layoutWeight(1)
           }
           .width('100%')
 
           this.SectionTitle('最近调用')
           if (this.mcpCalls.length === 0) {
-            Text('暂无调用').fontSize(11).fontColor('#555555').width('100%')
+            Text('暂无调用').fontSize(12).fontColor('#98AABD').width('100%')
           }
           ForEach(this.mcpCalls, (line: string) => {
-            Text(line).fontSize(11).fontColor(line.indexOf('✗') >= 0 ? '#FF8A80' : '#CFCFCF')
+            Text(line).fontSize(12).fontColor(line.indexOf('✗') >= 0 ? '#FF8A80' : '#CFCFCF')
               .fontFamily('monospace').width('100%')
           }, (line: string, idx: number) => idx.toString() + '_' + line)
         } else {
-          Text('未启动。点“启动服务”后，电脑端按上面三种方式之一接入。')
-            .fontSize(11).fontColor('#757575').width('100%')
+          Text('启动后将显示连接地址、配对码和客户端配置。')
+            .fontSize(12).fontColor('#98AABD').width('100%')
         }
-        this.SectionTitle('可用工具（' + this.mcpToolCount + ' 个，覆盖 hdc 文件/应用/日志/参数/电源/UI/脚本）')
+        Row() {
+          Text('可用工具 · ' + this.mcpToolCount).fontSize(16).fontColor('#EDF3F8')
+          Blank()
+          Text(this.showTools ? '收起 −' : '展开 +').fontSize(13).fontColor('#72DCC6')
+        }.width('100%').padding({ top: 20, bottom: 16 }).onClick(() => { this.showTools = !this.showTools; })
+        if (this.showTools) {
         ForEach(this.mcpTools, (line: string) => {
           if (line.startsWith('【')) {
-            Text(line).fontSize(11).fontColor('#4FC3F7').width('100%').margin({ top: 6 })
+            Text(line).fontSize(12).fontColor('#72DCC6').width('100%').margin({ top: 6 })
           } else {
-            Text(line).fontSize(10).fontColor('#9E9E9E').width('100%')
+            Text(line).fontSize(12).fontColor('#A8B7C7').width('100%')
           }
         }, (line: string, idx: number) => idx.toString() + '_' + line)
+        }
       }
-      .padding(12)
+      .padding(20)
       .width('100%')
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#121418')
+    .align(Alignment.Top)
+    .backgroundColor('#0D141C')
   }
 
   @Builder
   LogTab() {
-    List({ scroller: this.scor, space: 2 }) {
-      ListItem() {
-        Row({ space: 8 }) {
-          this.Btn('清空日志', () => {
-            this.logLines.splice(0, this.logLines.length);
-          }, '#546E7A')
-          this.Btn('断开', () => {
-            this.disconnect();
-          }, '#E53935')
-          Blank()
-          Text(this.trafficText)
-            .fontSize(11).fontColor('#7F8C8D')
-        }
-        .width('100%')
+    Column({ space: 12 }) {
+      this.PageHeading('运行日志', '连接状态与每一步执行结果')
+      Row({ space: 8 }) {
+        this.Btn('清空日志', () => { this.logLines = []; }, '#28394B')
+        Blank()
+        Text(this.logLines.length + ' 条记录').fontSize(12).fontColor('#98AABD')
+      }.width('100%')
+      if (this.trafficText.length > 0) {
+        Text(this.trafficText).fontSize(12).fontColor('#72DCC6').width('100%')
       }
-      ForEach(this.logLines, (line: string) => {
-        ListItem() {
-          Text(line)
-            .fontSize(11)
-            .fontColor(line.indexOf('失败') >= 0 || line.indexOf('✗') >= 0 ? '#FF8A80' : '#CFCFCF')
-            .fontFamily('monospace')
-            .width('100%')
-            .padding({ left: 12, right: 12, top: 2, bottom: 2 })
+      List({ scroller: this.scor, space: 12 }) {
+        if (this.logLines.length === 0) {
+          ListItem() {
+            Text('暂无日志，连接设备后将在这里显示运行记录。')
+              .fontSize(14).fontColor('#98AABD').padding(16)
+          }
         }
-      }, (line: string, idx: number) => idx.toString() + '_' + line)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#121418')
+        ForEach(this.logLines, (line: string) => {
+          ListItem() {
+            Text(line).fontSize(12).lineHeight(20)
+              .fontColor(line.indexOf('失败') >= 0 || line.indexOf('✗') >= 0 ? '#F3A998' : '#B9C7D5')
+              .fontFamily('monospace').copyOption(CopyOptions.LocalDevice).width('100%')
+          }
+        }, (line: string, idx: number) => idx.toString() + '_' + line)
+      }.width('100%').layoutWeight(1).padding(16).backgroundColor('#17222E').borderRadius(16)
+    }.padding(20).width('100%').height('100%')
   }
 
   @Builder
   AboutTab() {
     Scroll() {
       Column({ space: 10 }) {
-        Text('HdcCtl').fontSize(22).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
-        Text('复刻“大圣自动点击器”核心能力：不依赖无障碍服务，通过 hdc 协议操控本机')
-          .fontSize(12).fontColor('#9E9E9E')
+        Text('关于 HdcCtl').fontSize(24).fontColor('#FFFFFF').fontWeight(FontWeight.Bold)
+        Text('你的设备自动化工作台。\n通过 HDC 连接，让操作、脚本与 AI 在此协同。')
+          .fontSize(12).fontColor('#A8B7C7')
         this.SectionTitle('原理')
         Text('1. 开发人员选项 → 无线调试 打开后，hdcd 在本机监听一个随机端口\n' +
         '2. 本应用用 TCP 连接 127.0.0.1:端口，完成 hdc 通道握手与会话握手\n' +
         '3. 首次连接需在弹窗中允许调试：应用用 RSA-3072 密钥对 token 做 PSS/SHA-512 签名\n' +
         '4. 通过 CMD_UNITY_EXECUTE 执行 uitest uiInput / screenCap / dumpLayout 等指令')
-          .fontSize(12).fontColor('#BDBDBD').lineHeight(18)
+          .fontSize(12).fontColor('#B9C7D5').lineHeight(18)
         this.SectionTitle('本机公钥指纹 (SHA-256)')
         Text(this.fpText.length > 0 ? this.fpText : '连接后显示')
-          .fontSize(11).fontColor('#4FC3F7').fontFamily('monospace').copyOption(CopyOptions.LocalDevice)
+          .fontSize(12).fontColor('#72DCC6').fontFamily('monospace').copyOption(CopyOptions.LocalDevice)
         Row({ space: 8 }) {
           this.Btn('重置密钥', () => {
             this.resetKey();
-          }, '#E53935')
+          }, '#8D4048')
         }
         this.SectionTitle('开源参考')
         Text('• openharmony/developtools_hdc（官方 hdc 实现，协议来源）\n' +
         '• w1663/hdc-js（纯 JS 的 HDC 线协议实现，借鉴了帧解析思路）\n' +
         '• HarmonyOS uitest（uiInput / screenCap / dumpLayout）')
-          .fontSize(12).fontColor('#BDBDBD').lineHeight(18)
+          .fontSize(12).fontColor('#B9C7D5').lineHeight(18)
         this.SectionTitle('如何获取端口')
         Text('设置 → 系统和更新 → 开发人员选项 → 无线调试 → 打开，界面显示“IP 地址和端口”，只需填端口（冒号后的数字）。\n' +
         '注意：无线调试关闭再打开后端口会变化；部分机型需先连接 Wi‑Fi 并保持屏幕解锁。')
-          .fontSize(12).fontColor('#BDBDBD').lineHeight(18)
+          .fontSize(12).fontColor('#B9C7D5').lineHeight(18)
       }
       .padding(16)
       .width('100%')
@@ -1305,91 +1298,95 @@ struct Index {
   @Builder
   AiTab() {
     Column({ space: 8 }) {
-      // 顶栏：模型 / 配置 / 新对话
-      Row({ space: 8 }) {
-        Text('AI').fontSize(15).fontWeight(FontWeight.Bold).fontColor('#FFFFFF')
+      Row() {
+        Text('AI 助手').fontSize(24).fontWeight(FontWeight.Bold).fontColor('#EDF3F8')
+        Blank()
+        Button(this.aiShowCfg ? '收起' : '配置').fontSize(13).height(40)
+          .backgroundColor('#202E3D').fontColor('#72DCC6')
+          .onClick(() => { this.aiShowCfg = !this.aiShowCfg; })
+        Button('新对话').fontSize(13).height(40).margin({ left: 8 })
+          .backgroundColor('#202E3D').fontColor('#B9C7D5').onClick(() => { this.aiNewChat(); })
+      }.width('100%')
+      Row() {
         Select(this.aiModelOptions)
           .selected(this.aiModelIdx)
           .value(AI_MODELS[this.aiModelIdx])
           .font({ size: 12 })
           .fontColor('#E0E0E0')
-          .backgroundColor('#1E2630')
-          .selectedOptionBgColor('#2E8BFC')
+          .backgroundColor('#202E3D')
+          .arrowPosition(ArrowPosition.END)
+          .selectedOptionBgColor('#247D74')
           .selectedOptionFontColor('#FFFFFF')
           .optionFontColor('#E0E0E0')
-          .optionBgColor('#1E2630')
+          .optionBgColor('#202E3D')
           .onSelect((index: number) => {
             this.aiModelIdx = index;
             this.applyAiCfg(true);
           })
         Blank()
-        Text(this.aiShowCfg ? '收起配置' : 'API 配置')
-          .fontSize(12).fontColor('#4FC3F7').padding({ left: 8, right: 8, top: 6, bottom: 6 })
-          .backgroundColor('#1E2630').borderRadius(8)
-          .onClick(() => {
-            this.aiShowCfg = !this.aiShowCfg;
-          })
-        this.Btn('新对话', () => {
-          this.aiNewChat();
-        }, '#455A64')
-      }
-      .width('100%')
+        Text('本机工具 · ' + this.mcpToolCount).fontSize(12).fontColor('#98AABD')
+      }.width('100%')
 
       if (this.aiShowCfg) {
-        Column({ space: 6 }) {
-          TextInput({ text: this.aiKey, placeholder: 'DeepSeek API Key（sk-…）' })
+        Scroll() {
+        Column({ space: 8 }) {
+          Text('连接你的 AI').fontSize(18).fontColor('#EDF3F8').width('100%')
+          Text('密钥保存在本机，连接到下方服务。').fontSize(12).fontColor('#98AABD').width('100%')
+          Text('API Key').fontSize(12).fontColor('#B9C7D5').width('100%')
+          TextInput({ text: this.aiKey, placeholder: 'DeepSeek API Key（sk-…）' }).id('ai-config-key')
             .type(InputType.Password)
-            .fontSize(13).height(38).backgroundColor('#1A1D23').fontColor('#FFFFFF')
+            .fontSize(13).height(44).backgroundColor('#17222E').fontColor('#FFFFFF').placeholderColor('#98AABD')
             .onChange((v: string) => {
               this.aiKey = v;
             })
-          TextInput({ text: this.aiBase, placeholder: 'API Base URL' })
-            .fontSize(13).height(38).backgroundColor('#1A1D23').fontColor('#FFFFFF')
+          Text('服务地址').fontSize(12).fontColor('#B9C7D5').width('100%')
+          TextInput({ text: this.aiBase, placeholder: 'API Base URL' }).id('ai-config-base')
+            .fontSize(13).height(44).backgroundColor('#17222E').fontColor('#FFFFFF').placeholderColor('#98AABD')
             .onChange((v: string) => {
               this.aiBase = v;
             })
           Row({ space: 8 }) {
             this.Btn('保存配置', () => {
               this.applyAiCfg(true);
-            }, '#2E8BFC')
+              if (this.aiKeySet) { this.aiShowCfg = false; }
+            }, '#247D74')
             Text(this.aiKeySet ? '✓ Key 已配置' : '尚未配置 Key')
-              .fontSize(11).fontColor(this.aiKeySet ? '#4CD964' : '#FF9800')
-            Blank()
-            Text('工具：MCP ' + this.mcpToolCount + ' 个')
-              .fontSize(11).fontColor('#78909C')
+              .fontSize(12).fontColor(this.aiKeySet ? '#72DCC6' : '#EAC58A')
+
           }
           .width('100%')
         }
-        .width('100%').padding(10).backgroundColor('#161B22').borderRadius(10)
-      }
-
+        .width('100%').padding(12).backgroundColor('#17222E').borderRadius(16)
+        }.layoutWeight(1).width('100%').align(Alignment.Top)
+      } else {
+      if (this.aiKeySet || this.aiRunning) {
       Text(this.aiStatus)
-        .fontSize(11).fontColor('#90A4AE').maxLines(2)
+        .fontSize(12).fontColor('#90A4AE').maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .width('100%')
 
+      }
       // 消息列表
       List({ scroller: this.aiScor, space: 6 }) {
         if (this.aiItems.length === 0) {
           ListItem() {
             Column({ space: 6 }) {
-              Text('直接对我说，我会用本机 MCP 工具操作这台手机：')
-                .fontSize(12).fontColor('#BDBDBD')
-              Text('• 看看屏幕上是什么\n• 当前前台是什么应用？帮我回到桌面\n• 打开计算器，算 123×456\n• 列出 /data/local/tmp 下的文件\n• 把屏幕亮度调到最低（先确认）')
-                .fontSize(12).fontColor('#78909C').lineHeight(18)
-              Row({ space: 6 }) {
-                ForEach(['看看屏幕上是什么', '当前前台应用', '回到桌面', '打开计算器'], (q: string) => {
+              Text('想让设备做些什么？').fontSize(18).fontColor('#EDF3F8').fontWeight(FontWeight.Medium)
+              Text('描述任务，让 AI 操作设备。\n首次使用请先配置 API Key。')
+                .fontSize(13).fontColor('#98AABD').lineHeight(20).margin({ top: 4, bottom: 8 })
+              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(10) } }) {
+                ForEach(['看看屏幕上是什么', '查看已保存脚本', '回到桌面', '打开计算器'], (q: string) => {
                   Text(q)
-                    .fontSize(11).fontColor('#4FC3F7')
+                    .fontSize(12).fontColor('#72DCC6')
                     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                    .backgroundColor('#1E2630').borderRadius(14)
+                    .backgroundColor('#202E3D').borderRadius(14)
                     .onClick(() => {
                       this.aiQuick(q);
                     })
                 }, (q: string) => q)
               }
             }
-            .width('100%').padding(12).backgroundColor('#1A1D23').borderRadius(12)
+            .width('100%').padding(16).backgroundColor('#17222E').borderRadius(12)
             .alignItems(HorizontalAlign.Start)
           }
         }
@@ -1399,7 +1396,7 @@ struct Index {
               Row() {
                 Text(item.text)
                   .fontSize(14).fontColor('#FFFFFF').padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                  .backgroundColor('#2E8BFC').borderRadius(14).maxLines(30)
+                  .backgroundColor('#247D74').borderRadius(14).maxLines(30)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .width('100%').justifyContent(FlexAlign.End)
@@ -1407,37 +1404,37 @@ struct Index {
               Column({ space: 4 }) {
                 if (item.thinking.length > 0) {
                   Text('💭 ' + item.thinking)
-                    .fontSize(11).fontColor('#8D9DB6').maxLines(6)
+                    .fontSize(12).fontColor('#8D9DB6').maxLines(6)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 Text(item.text.length > 0 ? item.text : (item.streaming ? '…' : ''))
                   .fontSize(14).fontColor('#E8E8E8').width('100%')
                 if (item.streaming) {
-                  Text('▍').fontSize(14).fontColor('#4FC3F7')
+                  Text('▍').fontSize(14).fontColor('#72DCC6')
                 }
               }
-              .width('100%').padding(10).backgroundColor('#1E2630').borderRadius(12)
+              .width('100%').padding(10).backgroundColor('#202E3D').borderRadius(12)
               .alignItems(HorizontalAlign.Start)
             } else {
               Column({ space: 4 }) {
                 Row({ space: 6 }) {
-                  Text((item.isError ? '✗ ' : '✓ ') + item.name)
-                    .fontSize(12).fontColor(item.isError ? '#FF8A80' : '#4FC3F7').fontWeight(FontWeight.Medium)
+                  Text((item.streaming ? '◌ ' : (item.isError ? '✗ ' : '✓ ')) + item.name)
+                    .fontSize(12).fontColor(item.isError ? '#FF8A80' : '#72DCC6').fontWeight(FontWeight.Medium)
                   Text(item.streaming ? '执行中…' : '')
-                    .fontSize(11).fontColor('#FFB74D')
+                    .fontSize(12).fontColor('#FFB74D')
                 }
                 if (item.args.length > 0 && item.args !== '{}') {
                   Text(item.args)
-                    .fontSize(10).fontColor('#78909C').fontFamily('monospace').maxLines(3)
+                    .fontSize(12).fontColor('#98AABD').fontFamily('monospace').maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 if (item.result.length > 0) {
                   Text(item.result)
-                    .fontSize(11).fontColor('#B0BEC5').fontFamily('monospace').maxLines(8)
+                    .fontSize(12).fontColor('#B0BEC5').fontFamily('monospace').maxLines(8)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
               }
-              .width('100%').padding(10).backgroundColor('#161B22').borderRadius(10)
+              .width('100%').padding(10).backgroundColor('#17222E').borderRadius(10)
               .border({ width: 0.5, color: '#263238' })
               .alignItems(HorizontalAlign.Start)
             }
@@ -1450,110 +1447,89 @@ struct Index {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
-      .backgroundColor('#121418')
+      .backgroundColor('#0D141C')
 
       // 输入区
       Row({ space: 8 }) {
-        TextArea({ text: this.aiInput, placeholder: '对我说，我可以直接操作这台手机…' })
-          .fontSize(14).backgroundColor('#1A1D23').fontColor('#FFFFFF').borderRadius(10)
-          .height(72).layoutWeight(1)
+        TextArea({ text: this.aiInput, placeholder: '描述任务…' }).id('ai-chat-input')
+          .fontSize(14).backgroundColor('#17222E').fontColor('#FFFFFF').placeholderColor('#98AABD').borderRadius(10)
+          .height(56).layoutWeight(1)
           .onChange((v: string) => {
             this.aiInput = v;
           })
         Button(this.aiRunning ? '停止' : '发送')
           .fontSize(14).fontWeight(FontWeight.Medium)
-          .height(44).backgroundColor(this.aiRunning ? '#FF5252' : '#2E8BFC')
+          .height(44).fontColor('#FFFFFF').backgroundColor(this.aiRunning ? '#8D4048' : '#247D74')
           .onClick(() => {
             this.aiSend();
           })
       }
       .width('100%')
       .alignItems(VerticalAlign.Bottom)
+      }
     }
     .width('100%')
     .height('100%')
-    .padding(12)
+    .padding(20)
+  }
+
+  @Builder
+  PageHeading(title: string, subtitle: string) {
+    Column({ space: 6 }) {
+      Text(title).fontSize(24).fontWeight(FontWeight.Bold).fontColor('#EDF3F8')
+      Text(subtitle).fontSize(13).fontColor('#98AABD')
+    }.width('100%').alignItems(HorizontalAlign.Start).margin({ bottom: 12 })
+  }
+
+  @Builder
+  NavItem(index: number, label: string, icon: Resource) {
+    Column({ space: 5 }) {
+      Image(icon).width(21).height(21).opacity(this.selectedTab === index ? 1 : 0.65)
+      Text(label).fontSize(11).fontWeight(this.selectedTab === index ? FontWeight.Bold : FontWeight.Normal)
+        .fontColor(this.selectedTab === index ? '#72DCC6' : '#98AABD')
+    }.width('100%').height(60).justifyContent(FlexAlign.Center)
+      .backgroundColor(this.selectedTab === index ? '#1B2F36' : '#111C27').borderRadius(12)
   }
 
   build() {
     Column() {
-      // 顶部：连接栏
-      Column({ space: 6 }) {
+      Column({ space: 12 }) {
         Row({ space: 8 }) {
-          Text('HdcCtl').fontSize(18).fontWeight(FontWeight.Bold).fontColor('#FFFFFF')
+          Text('H').fontSize(18).fontWeight(FontWeight.Bold).fontColor('#0D141C')
+            .width(32).height(32).textAlign(TextAlign.Center).backgroundColor('#72DCC6').borderRadius(10)
+          Text('HdcCtl').fontSize(20).fontWeight(FontWeight.Bold).fontColor('#EDF3F8')
           Blank()
-          TextInput({ text: this.portText, placeholder: '无线调试端口' })
-            .type(InputType.Number)
-            .width(120)
-            .height(36)
-            .fontSize(13)
-            .backgroundColor('#1E2229')
-            .fontColor('#FFFFFF')
-            .onChange((s: string) => {
-              this.portText = s;
-            })
-          if (this.client.isReady()) {
-            this.Btn('断开', () => {
-              this.disconnect();
-            }, '#E53935')
-          } else {
-            this.Btn('连接', () => {
-              this.connect();
-            }, '#43A047')
-          }
-        }
-        .width('100%')
-        Row({ space: 6 }) {
           this.StatusDot()
-          Text(this.statusText).fontSize(11).fontColor('#BDBDBD').layoutWeight(1).maxLines(2)
+          Text(this.connected ? '已连接' : (this.busy ? '连接中' : '未连接'))
+            .fontSize(12).fontColor(this.statusColor)
+        }.width('100%')
+        Row({ space: 10 }) {
+          TextInput({ text: this.portText, placeholder: '无线调试端口' })
+            .type(InputType.Number).layoutWeight(1).height(44).fontSize(14)
+            .backgroundColor('#202E3D').fontColor('#EDF3F8').placeholderColor('#98AABD')
+            .borderRadius(12).enabled(!this.connected && !this.busy)
+            .onChange((s: string) => { this.portText = s; })
+          Button(this.connected ? '断开' : (this.busy ? '连接中…' : '连接设备'))
+            .fontSize(14).fontWeight(FontWeight.Medium).height(44).borderRadius(12)
+            .backgroundColor(this.connected ? '#28394B' : '#72DCC6')
+            .fontColor(this.connected ? '#EDF3F8' : '#102D2A').enabled(!this.busy)
+            .onClick(() => { if (this.connected) { this.disconnect(); } else { this.connect(); } })
+        }.width('100%')
+        if (this.statusText !== '开启无线调试后，输入端口即可连接') {
+          Text(this.statusText).fontSize(12).fontColor(this.statusColor).width('100%').maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%')
-      }
-      .padding({ left: 12, right: 12, top: 10, bottom: 8 })
-      .width('100%')
-      .backgroundColor('#1A1D23')
-
+      }.padding({ left: 20, right: 20, top: 12, bottom: 16 }).width('100%').backgroundColor('#111C27')
       Tabs({ barPosition: BarPosition.End, controller: this.tabsCtl }) {
-        TabContent() {
-          this.ScreenTab()
-        }
-        .tabBar('屏幕')
-
-        TabContent() {
-          this.ScriptTab()
-        }
-        .tabBar('脚本')
-
-        TabContent() {
-          this.McpTab()
-        }
-        .tabBar('MCP')
-
-        TabContent() {
-          this.AiTab()
-        }
-        .tabBar('AI')
-
-        TabContent() {
-          this.LogTab()
-        }
-        .tabBar('日志')
-
-        TabContent() {
-          this.AboutTab()
-        }
-        .tabBar('关于')
-      }
-      .barHeight(52)
-      .scrollable(true)
-      .vertical(false)
-      .onChange((_i: number) => {
-      })
-      .layoutWeight(1)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#121418')
+        TabContent() { this.ScreenTab() }.tabBar(this.NavItem(0, '屏幕', $r('app.media.nav_screen')))
+        TabContent() { this.ScriptTab() }.tabBar(this.NavItem(1, '脚本', $r('app.media.nav_script')))
+        TabContent() { this.McpTab() }.tabBar(this.NavItem(2, 'MCP', $r('app.media.nav_mcp')))
+        TabContent() { this.AiTab() }.tabBar(this.NavItem(3, 'AI', $r('app.media.nav_ai')))
+        TabContent() { this.LogTab() }.tabBar(this.NavItem(4, '日志', $r('app.media.nav_log')))
+        TabContent() { this.AboutTab() }.tabBar(this.NavItem(5, '关于', $r('app.media.nav_about')))
+      }.barHeight(68).barBackgroundColor('#111C27').scrollable(false).vertical(false)
+        .onChange((i: number) => { this.selectedTab = i; }).layoutWeight(1)
+    }.width('100%').height('100%').backgroundColor('#0D141C')
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 }
