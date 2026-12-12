@@ -13,6 +13,7 @@
 /.preview/
 **/.hvigor/
 **/.preview/
+**/.cxx/
 oh_modules/
 **/oh_modules/
 local.properties
@@ -38,3 +39,12 @@ dbg_*.json
 
 # Python regression-test caches
 __pycache__/
+
+# Reproducible Agent runtime dependencies and generated bundle
+node_modules/
+/runtime/dsh/bridge/
+/entry/libs/**/*.so
+/entry/src/main/resources/rawfile/agent-runtime.zip
+/entry/src/main/cpp/agent/python/vendor/
+/entry/src/main/cpp/agent/python/libs/
+/entry/src/main/resources/rawfile/agent_python/python313.zip

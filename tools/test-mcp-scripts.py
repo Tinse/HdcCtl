@@ -70,6 +70,8 @@ class McpScriptTest:
         raise AssertionError(f"Visible UI element missing: {key}={value}")
 
     def tap(self, value: str, key: str = "text") -> None:
+        if key == "text" and value in ("MCP", "脚本"):
+            self.tap("自动化")
         node = self.find(value, key)
         left, top, right, bottom = map(int, re.findall(r"-?\d+", node["bounds"]))
         self.hdc("shell", f"uitest uiInput click {(left + right) // 2} {(top + bottom) // 2}")
@@ -98,7 +100,7 @@ class McpScriptTest:
         self.hdc("shell", f"aa force-stop {self.BUNDLE}")
         self.hdc("shell", f"aa start -a EntryAbility -b {self.BUNDLE}")
         time.sleep(2)
-        self.find("未连接")
+        self.find("Agent")
 
     def start_mcp(self) -> None:
         self.token = ""

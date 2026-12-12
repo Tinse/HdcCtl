@@ -1,0 +1,44 @@
+{
+  "color": [
+    {
+      "name": "v2_bg",
+      "value": "#0D141C"
+    },
+    {
+      "name": "v2_surface",
+      "value": "#111C27"
+    },
+    {
+      "name": "v2_card",
+      "value": "#202E3D"
+    },
+    {
+      "name": "v2_text",
+      "value": "#EDF3F8"
+    },
+    {
+      "name": "v2_muted",
+      "value": "#98AABD"
+    },
+    {
+      "name": "v2_accent",
+      "value": "#72DCC6"
+    },
+    {
+      "name": "v2_accent_text",
+      "value": "#102D2A"
+    },
+    {
+      "name": "v2_error",
+      "value": "#F3A998"
+    },
+    {
+      "name": "v2_warning",
+      "value": "#EAC58A"
+    },
+    {
+      "name": "v2_border",
+      "value": "#3D5265"
+    }
+  ]
+}

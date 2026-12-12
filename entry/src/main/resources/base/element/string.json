@@ -1,6 +1,22 @@
 {
   "string": [
     {
+      "name": "permission_calendar_read_desc",
+      "value": "在您让 Agent 查询日程时，读取系统允许本应用访问的日历与事件"
+    },
+    {
+      "name": "permission_calendar_write_desc",
+      "value": "按您的指令创建、修改或删除单个日程，不删除整个日历"
+    },
+    {
+      "name": "permission_location_desc",
+      "value": "仅在您选择定位兼容模式时，用低频定位辅助后台任务运行；位置不保存、不上传"
+    },
+    {
+      "name": "permission_bg_location_desc",
+      "value": "在您选择的定位兼容模式下，切换应用后继续低频定位以辅助任务运行"
+    },
+    {
       "name": "module_desc",
       "value": "HdcCtl 主模块"
     },

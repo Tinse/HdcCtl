@@ -56,6 +56,12 @@ export enum HdcState {
 }
 
 export class PendingCommand {
+  guard: (() => void) | null = null;
+  sentAudit: ((channelId: number) => Promise<void>) | null = null;
+  connectionGeneration: number = 0;
+  sendReady: boolean = false;
+  channelClosed: boolean = false;
+  settled: boolean = false;
   command: number = CMD_UNITY_EXECUTE;
   channelId: number = 0;
   payload: Uint8Array = new Uint8Array(0);
@@ -79,6 +85,11 @@ function randomU32(): number {
 }
 
 export class HdcClient {
+  /** Captured by each command so a late callback cannot inherit a new run's lease. */
+  commandGuard: (() => void) | null = null;
+  /** Captured alongside commandGuard. Records actual successful socket.send, not dispatch intent. */
+  commandSentAudit: ((channelId: number) => Promise<void>) | null = null;
+  private connectionGeneration: number = 0;
   private tcp: socket.TCPSocket | null = null;
   private rx: ByteBuf = new ByteBuf();
   private state: HdcState = HdcState.Idle;
@@ -150,7 +161,7 @@ export class HdcClient {
   }
 
   /** 连接本机 hdcd；成功时 state=Ready，失败抛出 Error */
-  async connect(ctx: common.Context, port: number, timeoutMs: number = 25000): Promise<void> {
+  async connect(ctx: common.Context, port: number, timeoutMs: number = 25000, allowGenerateKey: boolean = true): Promise<void> {
     await this.disconnect();
     this.rx.clear();
     this.rxBytes = 0;
@@ -160,7 +171,7 @@ export class HdcClient {
     this.daemonVersion = '';
     this.setState(HdcState.Connecting, '正在连接 ' + this.connectStr + ' …');
     try {
-      this.keyPair = await HdcAuth.ensureKeyPair(ctx);
+      this.keyPair = await HdcAuth.ensureKeyPair(ctx, allowGenerateKey);
     } catch (e) {
       this.setState(HdcState.Error, '读取/生成 RSA 密钥失败: ' + errText(e));
       throw new Error(this.stateMsg);
@@ -168,14 +179,17 @@ export class HdcClient {
     const tcp: socket.TCPSocket = socket.constructTCPSocketInstance();
     this.tcp = tcp;
     tcp.on('message', (info: socket.SocketMessageInfo) => {
+      if (this.tcp !== tcp) { return; }
       this.onData(info.message);
     });
     tcp.on('error', (err: BusinessError) => {
-      this.setState(HdcState.Error, '网络错误: ' + err.message);
+      if (this.tcp !== tcp) { return; }
+      this.failConnection('网络错误，已发送命令结果未知: ' + err.message);
     });
     tcp.on('close', () => {
+      if (this.tcp !== tcp) { return; }
       if (this.state !== HdcState.Idle) {
-        this.setState(HdcState.Error, '连接已断开');
+        this.failConnection('连接已断开，已发送命令结果未知');
       }
     });
     try {
@@ -224,6 +238,7 @@ export class HdcClient {
   }
 
   async disconnect(): Promise<void> {
+    this.connectionGeneration++;
     this.rejectAll(new Error('连接已关闭'));
     const waiter = this.readyWaiter;
     this.readyWaiter = null;
@@ -254,7 +269,7 @@ export class HdcClient {
       if (p.timer >= 0) {
         clearTimeout(p.timer);
       }
-      p.reject(err);
+      if (!p.settled) { p.settled = true; p.reject(err); }
     }
     while (this.queue.length > 0) {
       const q: PendingCommand = this.queue[0];
@@ -262,23 +277,30 @@ export class HdcClient {
       if (q.timer >= 0) {
         clearTimeout(q.timer);
       }
-      q.reject(err);
+      if (!q.settled) { q.settled = true; q.reject(err); }
     }
+  }
+
+  private failConnection(message: string): void {
+    // No queued command may cross a failed audit or an uncertain transport boundary.
+    try { this.setState(HdcState.Error, message); }
+    finally { this.rejectAll(new Error(message)); }
   }
 
   // ---------------- 收发 ----------------
 
-  private sendRaw(bytes: Uint8Array): void {
-    if (this.tcp === null) {
-      return;
-    }
-    this.txBytes += bytes.length;
+  private async sendRaw(bytes: Uint8Array): Promise<void> {
+    const tcp: socket.TCPSocket | null = this.tcp;
+    if (tcp === null) { throw new Error('连接已关闭'); }
+    const generation: number = this.connectionGeneration;
     const ab: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     const opt: socket.TCPSendOptions = { data: ab };
-    this.tcp.send(opt).catch((e: BusinessError) => {
-      this.setState(HdcState.Error, '发送失败: ' + e.message);
-    });
-    this.onTraffic(this.rxBytes, this.txBytes);
+    await tcp.send(opt);
+    if (generation === this.connectionGeneration) {
+      this.txBytes += bytes.length;
+      try { this.onTraffic(this.rxBytes, this.txBytes); }
+      catch (_) { /* A metrics observer cannot suppress the successful-send audit. */ }
+    }
   }
 
   private onData(ab: ArrayBuffer): void {
@@ -321,7 +343,10 @@ export class HdcClient {
     hs.connectKey = authType === AUTH_NONE ? this.connectStr : '';
     hs.buf = buf;
     hs.version = HDC_VERSION;
-    this.sendRaw(buildFrame(channelId, CMD_KERNEL_HANDSHAKE, hs.encode()));
+    const generation: number = this.connectionGeneration;
+    this.sendRaw(buildFrame(channelId, CMD_KERNEL_HANDSHAKE, hs.encode())).catch((error: Error): void => {
+      if (generation === this.connectionGeneration) { this.failConnection('握手发送失败: ' + errText(error)); }
+    });
   }
 
   private dispatch(f: HdcFrame): void {
@@ -338,12 +363,10 @@ export class HdcClient {
     if (f.command === CMD_KERNEL_CHANNEL_CLOSE) {
       const p = this.pending;
       if (p !== null && p.channelId === f.channelId) {
-        this.pending = null;
-        if (p.timer >= 0) {
-          clearTimeout(p.timer);
-        }
-        p.resolve(concatAll(p.chunks));
-        this.pump();
+        // A daemon can reply before the local send Promise resolves. Do not let
+        // that close acknowledge the command until its sent audit is durable.
+        p.channelClosed = true;
+        this.completeCommand(p);
       }
       return;
     }
@@ -456,22 +479,25 @@ export class HdcClient {
         return;
       }
       const p: PendingCommand = new PendingCommand();
+      p.guard = this.commandGuard;
+      p.sentAudit = this.commandSentAudit;
+      p.connectionGeneration = this.connectionGeneration;
       p.command = command;
       p.payload = payload;
       p.channelId = this.nextChannel++;
       p.resolve = resolve;
       p.reject = reject;
       p.timer = setTimeout(() => {
+        if (p.settled) { return; }
         if (this.pending === p) {
-          this.pending = null;
-          this.sendRaw(buildFrame(p.channelId, CMD_KERNEL_CHANNEL_CLOSE, new Uint8Array([1])));
-          reject(new Error('命令超时(' + timeoutMs + 'ms): ' + utf8Decode(payload).substring(0, 80)));
-          this.pump();
+          this.sendRaw(buildFrame(p.channelId, CMD_KERNEL_CHANNEL_CLOSE, new Uint8Array([1]))).catch((): void => {});
+          this.failConnection('命令超时(' + timeoutMs + 'ms)，结果未知，已停止后续排队命令: ' + utf8Decode(payload).substring(0, 80));
         } else {
           const idx: number = this.queue.indexOf(p);
           if (idx >= 0) {
             this.queue.splice(idx, 1);
           }
+          p.settled = true;
           reject(new Error('命令排队超时(' + timeoutMs + 'ms)'));
         }
       }, timeoutMs);
@@ -486,7 +512,44 @@ export class HdcClient {
     }
     const p: PendingCommand = this.queue[0];
     this.queue.splice(0, 1);
+    try { if (p.guard !== null) { p.guard(); } }
+    catch (error) {
+      clearTimeout(p.timer);
+      p.settled = true;
+      p.reject(error instanceof Error ? error : new Error('运行已结束'));
+      this.pump();
+      return;
+    }
+    if (p.connectionGeneration !== this.connectionGeneration || !this.isReady()) {
+      clearTimeout(p.timer); p.settled = true;
+      p.reject(new Error('连接代际已变更，命令未发送')); this.pump(); return;
+    }
     this.pending = p;
-    this.sendRaw(buildFrame(p.channelId, p.command, p.payload));
+    this.sendCommand(p);
+  }
+
+  private async sendCommand(p: PendingCommand): Promise<void> {
+    let sent: boolean = false;
+    try {
+      await this.sendRaw(buildFrame(p.channelId, p.command, p.payload));
+      sent = true;
+      // Use the captured owner even if disconnect/cancellation happened during send.
+      // A successful physical send must still have an audit attempt for that owner.
+      if (p.sentAudit !== null) { await p.sentAudit(p.channelId); }
+      p.sendReady = true;
+      this.completeCommand(p);
+    } catch (error) {
+      if (p.connectionGeneration !== this.connectionGeneration || p.settled) { return; }
+      this.failConnection((sent ? '发送审计失败' : '命令发送失败') + '，已发送命令结果未知，已停止后续排队命令: ' + errText(error));
+    }
+  }
+
+  private completeCommand(p: PendingCommand): void {
+    if (p.settled || this.pending !== p || p.connectionGeneration !== this.connectionGeneration || !p.channelClosed || !p.sendReady) { return; }
+    p.settled = true;
+    if (p.timer >= 0) { clearTimeout(p.timer); }
+    this.pending = null;
+    p.resolve(concatAll(p.chunks));
+    this.pump();
   }
 }

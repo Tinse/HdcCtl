@@ -31,6 +31,7 @@ def center(n):
  x1,y1,x2,y2=map(int,re.findall(r'-?\d+',n['bounds']));return (x1+x2)//2,(y1+y2)//2
 
 def tap(value,key='text',last=False):
+ if key=='text' and value in ('MCP','脚本'):tap('自动化')
  x,y=center(find(value,key,last));run('shell',f'uitest uiInput click {x} {y}');time.sleep(.3)
 
 def tapid(k):tap(k,'id')

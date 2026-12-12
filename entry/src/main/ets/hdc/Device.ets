@@ -61,7 +61,9 @@ export function shellQuote(s: string): string {
 
 export class Device {
   private client: HdcClient;
+  beforeUiAction: (() => Promise<void>) | null = null;
   private seq: number = 0;
+  private commandSeq: number = 0;
 
   constructor(client: HdcClient) {
     this.client = client;
@@ -71,40 +73,78 @@ export class Device {
     return this.client;
   }
 
+  /** A closed HDC channel only confirms transport completion. Keep the raw
+   * shell API unchanged; controlled device commands must also report an exit
+   * status, and some OHOS utilities report explicit errors with status zero. */
+  private async checkedShell(command: string, timeoutMs: number = 30000): Promise<string> {
+    const marker: string = '__HDCCTL_EXIT_' + Date.now() + '_' + this.commandSeq++ + '__';
+    const response: string = await this.client.shell('( ' + command +
+      ' ) 2>&1; printf \'\\n' + marker + '%s\\n\' "$?"', timeoutMs);
+    const boundary: number = response.lastIndexOf('\n' + marker);
+    if (boundary < 0) {
+      throw new Error('DEVICE_RESULT_UNKNOWN: 设备未返回命令退出状态: ' + response.substring(0, 2000));
+    }
+    const output: string = response.substring(0, boundary);
+    const status: string = response.substring(boundary + marker.length + 1).trim();
+    if (!/^\d+$/.test(status)) {
+      throw new Error('DEVICE_RESULT_UNKNOWN: 设备返回了无效退出状态: ' + response.substring(0, 2000));
+    }
+    // Deliberately match diagnostic line prefixes, not arbitrary user text or
+    // JSON fields that happen to contain words such as "error" or "failed".
+    const diagnostic: RegExp = /(?:^|\n)[ \t]*(?:error\s*(?::|\[)|\[error\]|fail(?:ed)?\s*:|failed to\b)/i;
+    if (Number(status) !== 0 || diagnostic.test(output)) {
+      throw new Error('DEVICE_COMMAND_FAILED: exit=' + status + '\n' + output.substring(0, 2000));
+    }
+    return output;
+  }
+
   async click(x: number, y: number): Promise<string> {
-    return this.client.shell('uitest uiInput click ' + x + ' ' + y);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput click ' + x + ' ' + y);
   }
 
   async doubleClick(x: number, y: number): Promise<string> {
-    return this.client.shell('uitest uiInput doubleClick ' + x + ' ' + y);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput doubleClick ' + x + ' ' + y);
   }
 
   async longClick(x: number, y: number): Promise<string> {
-    return this.client.shell('uitest uiInput longClick ' + x + ' ' + y);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput longClick ' + x + ' ' + y);
   }
 
   /** velocity: px/s，默认 600 */
   async swipe(x1: number, y1: number, x2: number, y2: number, velocity: number = 600): Promise<string> {
-    return this.client.shell('uitest uiInput swipe ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput swipe ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
   }
 
   /** 拖拽（uitest drag，与 swipe 同参，语义为按住拖动） */
   async drag(x1: number, y1: number, x2: number, y2: number, velocity: number = 600): Promise<string> {
-    return this.client.shell('uitest uiInput drag ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput drag ' + x1 + ' ' + y1 + ' ' + x2 + ' ' + y2 + ' ' + velocity);
   }
 
   /** 方向甩动：direction 0=左 1=右 2=上 3=下 */
   async fling(direction: number, velocity: number = 600): Promise<string> {
-    return this.client.shell('uitest uiInput dircFling ' + direction + ' ' + velocity);
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput dircFling ' + direction + ' ' + velocity);
   }
 
   /** key: Back / Home / Power 等（uitest keyEvent 支持的键名或键码） */
   async keyEvent(key: string): Promise<string> {
-    return this.client.shell('uitest uiInput keyEvent ' + key);
+    const named: string[] = ['Back', 'Home', 'Power', 'Menu', 'Enter', 'Tab', 'Space', 'Backspace',
+      'Delete', 'Escape', 'Up', 'Down', 'Left', 'Right', 'VolumeUp', 'VolumeDown'];
+    if (!named.includes(key) && !/^\d{1,5}$/.test(key)) {
+      throw new Error('INVALID_KEY: 按键须为支持的键名或数字键码');
+    }
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput keyEvent ' + shellQuote(key));
   }
 
   async inputText(x: number, y: number, text: string): Promise<string> {
-    return this.client.shell('uitest uiInput inputText ' + x + ' ' + y + ' ' + shellQuote(text));
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
+    return this.checkedShell('uitest uiInput inputText ' + x + ' ' + y + ' ' + shellQuote(text));
   }
 
   /** savePath 非空时把 PNG 复制到该设备路径保留（否则截完即删） */
@@ -112,14 +152,14 @@ export class Device {
     const t0: number = Date.now();
     const shot: ScreenShot = new ScreenShot();
     const path: string = TMP + (this.seq++ % 2) + '.png';
-    await this.client.shell('rm -f ' + path + '; uitest screenCap -p ' + path, 20000);
+    await this.checkedShell('rm -f ' + path + ' && uitest screenCap -p ' + path, 20000);
     const b64: string = await this.client.shell('cat ' + path + ' | base64', 90000);
     const clean: string = stripWs(b64);
     if (clean.length < 200) {
       throw new Error('截屏失败: ' + b64.substring(0, 300));
     }
     if (savePath.length > 0) {
-      await this.client.shell('cp ' + path + ' ' + shellQuote(savePath), 20000);
+      await this.checkedShell('cp ' + path + ' ' + shellQuote(savePath), 20000);
     }
     const bytes: Uint8Array = new util.Base64Helper().decodeSync(clean);
     const ab: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -131,19 +171,21 @@ export class Device {
     shot.rawBytes = bytes.length;
     shot.takenAt = Date.now();
     shot.costMs = shot.takenAt - t0;
-    this.client.shell('rm -f ' + path).catch((_e: Error) => {
+    await this.client.shell('rm -f ' + path).catch((_e: Error) => {
     });
     return shot;
   }
 
   async uiTree(): Promise<UiNode[]> {
     const path: string = TMP + 'layout.json';
-    await this.client.shell('uitest dumpLayout -p ' + path, 30000);
-    const text: string = await this.client.shell('cat ' + path, 60000);
-    const root: JsonVal = new JsonParser().parse(text);
+    await this.checkedShell('rm -f ' + path + ' && uitest dumpLayout -p ' + path, 30000);
+    const text: string = await this.checkedShell('cat ' + path, 60000);
+    const parser: JsonParser = new JsonParser();
+    const root: JsonVal = parser.parse(text);
+    if (!parser.valid() || root.type !== JT_OBJ) { throw new Error('DEVICE_COMMAND_FAILED: 控件树不是有效 JSON 对象'); }
     const nodes: UiNode[] = [];
     this.walk(root, 0, nodes);
-    this.client.shell('rm -f ' + path).catch((_e: Error) => {
+    await this.client.shell('rm -f ' + path).catch((_e: Error) => {
     });
     return nodes;
   }
@@ -182,59 +224,40 @@ export class Device {
    *  分屏/悬浮窗时可能有多个 FOREGROUND，取 Mission ID 最大（最新创建）的那个 */
   async foreground(): Promise<ForegroundApp> {
     const fg: ForegroundApp = new ForegroundApp();
-    const text: string = await this.client.shell('aa dump -l', 20000);
-    fg.raw = text;
+    const text: string = await this.checkedShell('aa dump -l', 20000);
     // 实机格式（每个 mission 一段，main name 在 bundle name 之前）：
     //   Mission ID #7494  mission name #[#bundle:module:ability] ...
     //   main name [CalculatorAbility]
     //   bundle name [com.huawei.hmos.calculator]
     //   state #FOREGROUND  start time [...]
     //   app state #FOREGROUND
-    // 必须按段解析，否则会把下一段的 state 安到上一段。
+    // 按任务解析窗口状态。后台任务和画中画能让进程保持 FOREGROUND，
+    // 此时 app state 与用户实际操作的前台窗口可以不同。
     const reId: RegExp = /^Mission ID #(\d+)/;
     const reBundle: RegExp = /bundle name \[([^\]]*)\]/;
     const reAbility: RegExp = /(?:main|ability) name \[([^\]]*)\]/;
-    const reState: RegExp = /\n\s*state #([A-Za-z_]+)/;
-    const reAppState: RegExp = /app state #([A-Za-z_]+)/;
+    const reState: RegExp = /^[ \t]*state #FOREGROUND\b/m;
     const blocks: string[] = text.split(/(?=Mission ID #)/);
     let bestId: number = -1;
-    let firstBlock: RegExpExecArray | null = null;
     for (const b of blocks) {
       const mId: RegExpExecArray | null = reId.exec(b);
       const mBundle: RegExpExecArray | null = reBundle.exec(b);
-      if (mId === null || mBundle === null) {
+      if (mId === null || mBundle === null || mBundle[1].length === 0 || !reState.test(b)) {
         continue;
       }
+      const id: number = parseInt(mId[1]);
+      if (id <= bestId) { continue; }
+      bestId = id;
       const mAbility: RegExpExecArray | null = reAbility.exec(b);
-      const ability: string = mAbility !== null ? mAbility[1] : '';
-      if (firstBlock === null) {
-        firstBlock = mBundle;
-        if (fg.bundle.length === 0) {
-          fg.bundle = mBundle[1];
-          fg.ability = ability;
-        }
-      }
-      const mState: RegExpExecArray | null = reState.exec(b);
-      const mApp: RegExpExecArray | null = reAppState.exec(b);
-      const isFg: boolean = (mState !== null && mState[1].indexOf('FOREGROUND') >= 0) ||
-        (mApp !== null && mApp[1].indexOf('FOREGROUND') >= 0);
-      if (isFg) {
-        const id: number = parseInt(mId[1]);
-        if (id > bestId) {
-          bestId = id;
-          fg.bundle = mBundle[1];
-          fg.ability = ability;
-        }
-      }
-    }
-    if (fg.bundle.length === 0 && firstBlock !== null) {
-      fg.bundle = firstBlock[1];
+      fg.bundle = mBundle[1];
+      fg.ability = mAbility !== null ? mAbility[1] : '';
+      fg.raw = b.trim();
     }
     return fg;
   }
 
   async listApps(): Promise<string[]> {
-    const text: string = await this.client.shell('bm dump -a', 30000);
+    const text: string = await this.checkedShell('bm dump -a', 30000);
     const out: string[] = [];
     for (const line of text.split('\n')) {
       const s: string = line.trim();
@@ -247,7 +270,7 @@ export class Device {
 
   /** 查询应用主 Ability（bm dump 的 mainElementName 形如 bundle.abilityName）；失败返回空串 */
   async mainAbility(bundle: string): Promise<string> {
-    const dump: string = await this.client.shell('bm dump -n ' + shellQuote(bundle), 20000);
+    const dump: string = await this.checkedShell('bm dump -n ' + shellQuote(bundle), 20000);
     const m: RegExpExecArray | null = /"mainElementName":\s*"([^"]+)"/.exec(dump);
     if (m === null) {
       return '';
@@ -261,6 +284,7 @@ export class Device {
   }
 
   async startApp(bundle: string, ability: string): Promise<string> {
+    if (this.beforeUiAction !== null) { await this.beforeUiAction(); }
     let ab: string = ability;
     if (ab.length === 0) {
       ab = await this.mainAbility(bundle);
@@ -268,11 +292,11 @@ export class Device {
     if (ab.length === 0) {
       ab = 'EntryAbility';
     }
-    return this.client.shell('aa start -b ' + shellQuote(bundle) + ' -a ' + shellQuote(ab), 20000);
+    return this.checkedShell('aa start -b ' + shellQuote(bundle) + ' -a ' + shellQuote(ab), 20000);
   }
 
   async stopApp(bundle: string): Promise<string> {
-    return this.client.shell('aa force-stop ' + shellQuote(bundle), 20000);
+    return this.checkedShell('aa force-stop ' + shellQuote(bundle), 20000);
   }
 
   async deviceInfo(): Promise<string> {

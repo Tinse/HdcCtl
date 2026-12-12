@@ -29,6 +29,19 @@ function Find-Tool([string[]]$Candidates, [string]$Description) {
   }
   throw "找不到 $Description，请通过 -DevEcoHome / -SdkHome / -JavaHome 指定工具路径。"
 }
+function Assert-HdcInstallSuccess([string]$Output, [int]$ExitCode) {
+  # hdc can exit 0 while the bundle manager reports a failed installation.
+  if ($ExitCode -ne 0 -or $Output -match '(?i)failed to install|\[fail\]|\berror\s*:' -or
+      $Output -notmatch '(?i)install bundle successfully') {
+    throw '安装失败或未得到成功确认；不会启动设备上的旧版本。'
+  }
+}
+function Assert-HdcConnectSuccess([string]$Output, [int]$ExitCode) {
+  if ($ExitCode -ne 0 -or $Output -match '(?i)\[fail\]|\berror\s*:' -or
+      $Output -notmatch '(?i)connect ok|target is connected') {
+    throw '连接失败或未得到成功确认。'
+  }
+}
 
 $hvigorOnPath = Get-Command hvigorw.bat -ErrorAction SilentlyContinue
 $hvigorCandidates = @()
@@ -61,8 +74,10 @@ if ($Device) { $deviceArgs = @('-t', $Device) }
 
 if ($Port -gt 0) {
   Write-Host ">> hdc tconn ${Phone}:$Port"
-  & $hdc tconn "${Phone}:$Port"
-  if ($LASTEXITCODE -ne 0) { throw '连接设备失败' }
+  $connectOutput = @(& $hdc tconn "${Phone}:$Port" 2>&1)
+  $connectExitCode = $LASTEXITCODE
+  $connectOutput | ForEach-Object { Write-Host $_ }
+  Assert-HdcConnectSuccess ($connectOutput -join "`n") $connectExitCode
   if (-not $Device) { $deviceArgs = @('-t', "${Phone}:$Port") }
 }
 
@@ -73,6 +88,9 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "hvigor 构建失败" }
 
   $unsignedHap = Join-Path $root 'entry\build\default\outputs\default\entry-default-unsigned.hap'
+  $pythonExe = (Get-Command python.exe -ErrorAction Stop).Source
+  & $pythonExe (Join-Path $root 'tools\verify-native-hap.py') $unsignedHap
+  if ($LASTEXITCODE -ne 0) { throw 'HAP 原生运行时检查失败，已停止签名和安装。' }
   $signed   = Join-Path $root 'HdcCtl-signed.hap'
   if ($Sign -or ($Install -and -not $Unsigned)) {
     $cer = Join-Path $root 'signing\hdcctl_debug.cer'
@@ -90,8 +108,10 @@ try {
   if ($Install) {
     $installHap = if ($Unsigned) { $unsignedHap } else { $signed }
     Write-Host ">> hdc install"
-    & $hdc @deviceArgs install -r $installHap
-    if ($LASTEXITCODE -ne 0) { throw "安装失败" }
+    $installOutput = @(& $hdc @deviceArgs install -r $installHap 2>&1)
+    $installExitCode = $LASTEXITCODE
+    $installOutput | ForEach-Object { Write-Host $_ }
+    Assert-HdcInstallSuccess ($installOutput -join "`n") $installExitCode
     & $hdc @deviceArgs shell aa start -a EntryAbility -b com.gtc.hdcctl
     if ($LASTEXITCODE -ne 0) { throw '启动应用失败' }
   }

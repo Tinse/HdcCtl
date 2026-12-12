@@ -1,0 +1,6 @@
+{
+  "name": "libhdcagent.so",
+  "version": "1.0.0",
+  "description": "HdcCtl embedded DSH native host",
+  "types": "./Index.d.ts"
+}

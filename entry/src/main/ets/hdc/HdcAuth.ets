@@ -28,8 +28,10 @@ export class HdcAuth {
   }
 
   /** 读取本地密钥，没有则生成一对新密钥 */
-  static async ensureKeyPair(ctx: common.Context): Promise<cryptoFramework.KeyPair> {
-    if (HdcAuth.keyPair !== null) {
+  static async ensureKeyPair(ctx: common.Context, allowGenerate: boolean = true): Promise<cryptoFramework.KeyPair> {
+    // A headless process may outlive a foreground key reset. Re-read the files
+    // for every background connection instead of reusing a stale process cache.
+    if (allowGenerate && HdcAuth.keyPair !== null) {
       return HdcAuth.keyPair;
     }
     const pubPath: string = ctx.filesDir + PUB_FILE;
@@ -43,9 +45,11 @@ export class HdcAuth {
         HdcAuth.keyPair = await generator.convertKey(pubBlob, priBlob);
         return HdcAuth.keyPair;
       } catch (e) {
-        // 密钥损坏则重新生成
+        if (!allowGenerate) { throw new Error('已有调试密钥不可读取，后台任务不会重置密钥'); }
+        // 保留既有前台行为；后台任务不能自动重置授权。
       }
     }
+    if (!allowGenerate) { throw new Error('未找到完整的调试密钥，请先在前台连接并授权'); }
     const kp: cryptoFramework.KeyPair = await generator.generateKeyPair();
     const b64: util.Base64Helper = new util.Base64Helper();
     writeTextFile(pubPath, b64.encodeToStringSync(kp.pubKey.getEncoded().data));

@@ -2,7 +2,7 @@
 
 Requires a test emulator with an empty API key and the default DeepSeek base URL;
 otherwise the test skips without changing the configuration. No real AI request
-is made and no script is executed. Temporary configuration and records are cleaned
+is made. Only a harmless test script is executed. Temporary configuration and records are cleaned
 up, and the MCP server and local forwards are stopped at the end.
 
 python tools/test-ai-scripts.py --device 127.0.0.1:5555
@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DEFAULT_BASE = 'https://api.deepseek.com'
-REQUIRED_TOOLS = {'list_scripts', 'get_script', 'create_script', 'update_script', 'delete_script'}
+REQUIRED_TOOLS = {'list_scripts', 'get_script', 'create_script', 'update_script', 'delete_script', 'run_javascript'}
 FINAL_TEXT = '脚本工具链测试完成。'
 
 
@@ -30,7 +30,8 @@ class Scenario:
         self.name = 'AI回归-' + str(time.time_ns())[-16:]
         self.content = '# 中文长正文 "保留"\n' * 600 + 'delay 10\n'
         assert len(self.content) > 6000
-        self.updated = '# AI 已修改\ndelay 20\n'
+        self.updated = 'throw new Error("synthetic regression error")'
+        self.corrected = '6 * 7'
         self.key = 'sk-local-test-' + str(time.time_ns())
         self.script_id = ''
         self.version = 0
@@ -40,17 +41,19 @@ class Scenario:
         self.finished = threading.Event()
 
     def accept(self, body: dict) -> dict:
+        assert body.get('model') == 'hdcctl-custom-test-model', 'custom model was not sent'
         assert REQUIRED_TOOLS <= {t['function']['name'] for t in body['tools']}, 'AI request lacks script tools'
         if self.step == 0:
-            self.passed.append('all five script tools advertised to AI')
+            self.passed.append('script library and JavaScript tools advertised to AI')
         else:
             messages = [m for m in body['messages'] if m['role'] == 'tool']
             assert len(messages) == self.step, 'unexpected AI tool-message count'
             last = messages[-1]
-            # Parsing verifies the tool result was retained as complete JSON.
-            result = json.loads(last['content'])
-            expected = ['create_script', 'get_script', 'update_script', 'delete_script', 'list_scripts'][self.step - 1]
+            expected = ['create_script', 'get_script', 'update_script', 'run_javascript',
+                        'update_script', 'run_javascript', 'delete_script', 'list_scripts'][self.step - 1]
             assert last['name'] == expected, 'unexpected tool result'
+            # Failed tools are explicitly marked; successful library responses remain complete JSON.
+            result = None if self.step == 4 else json.loads(last['content'])
             if self.step == 1:
                 assert result['name'] == self.name
                 self.script_id = result['id']
@@ -65,9 +68,19 @@ class Scenario:
                 self.version = result['updated_at']
                 self.passed.append('AI updated script name and content')
             elif self.step == 4:
+                assert '工具执行失败' in last['content'] and 'synthetic regression error' in last['content']
+                self.passed.append('AI received the JavaScript error and explicit failure marker')
+            elif self.step == 5:
+                assert result['id'] == self.script_id and result['updated_at'] > self.version
+                self.version = result['updated_at']
+                self.passed.append('AI saved the corrected script using the current version')
+            elif self.step == 6:
+                assert result['ok'] and result['value'] == '42'
+                self.passed.append('AI tested the corrected script successfully')
+            elif self.step == 7:
                 assert result['deleted'] is True and result['id'] == self.script_id
                 self.passed.append('AI deleted the target script')
-            elif self.step == 5:
+            elif self.step == 8:
                 assert not any(s['id'] == self.script_id for s in result['scripts'])
                 self.passed.append('AI listed scripts and verified deletion')
                 return {'content': FINAL_TEXT}
@@ -76,6 +89,9 @@ class Scenario:
             ('get_script', {'id': self.script_id}),
             ('update_script', {'id': self.script_id, 'expected_updated_at': self.version,
                                'name': self.name + '-改名', 'content': self.updated}),
+            ('run_javascript', {'script': self.updated, 'timeout_ms': 5000}),
+            ('update_script', {'id': self.script_id, 'expected_updated_at': self.version, 'content': self.corrected}),
+            ('run_javascript', {'script': self.corrected, 'timeout_ms': 5000}),
             ('delete_script', {'id': self.script_id, 'expected_updated_at': self.version}),
             ('list_scripts', {}),
         ]
@@ -154,6 +170,8 @@ class Emulator:
         return (x1 + x2) // 2, (y1 + y2) // 2
 
     def tap(self, value: str, key: str = 'text', last: bool = False):
+        if key == 'text' and value in ('MCP', '脚本'):
+            self.tap('自动化')
         x, y = self.center(self.find(value, key, last))
         self.run('shell', f'uitest uiInput click {x} {y}')
         time.sleep(.25)
@@ -205,7 +223,7 @@ class Emulator:
             if hits:
                 return hits[0]
             if attempt < 3:
-                self.scroll_config(down=key == 'ai-config-base')
+                self.scroll_config(down=key in ('ai-config-base', 'ai-config-model'))
         raise AssertionError('Configuration input is not reachable: ' + key)
 
     def tool(self, name: str, args: dict):
@@ -290,9 +308,10 @@ def main() -> int:
         ns = emu.nodes()
         key_node = next(n for n in ns if n.get('id') == 'ai-config-key')
         base_node = next(n for n in ns if n.get('id') == 'ai-config-base')
+        model_node = emu.config_input('ai-config-model')
         empty_key = key_node.get('text', '') in ('', 'DeepSeek API Key（sk-…）')
         explicitly_unconfigured = any(n.get('text') == '尚未配置 Key' for n in ns)
-        if not empty_key or not explicitly_unconfigured or base_node.get('text', '').rstrip('/') != DEFAULT_BASE:
+        if not empty_key or not explicitly_unconfigured or base_node.get('text', '').rstrip('/') != DEFAULT_BASE or model_node.get('text') != 'deepseek-flash':
             print('SKIP: emulator already has an AI configuration; no settings changed.', flush=True)
             return 0
         emu.start_mcp()
@@ -309,17 +328,18 @@ def main() -> int:
         config_changed = True  # Restore even if configuring fails halfway through.
         emu.fill('ai-config-base', f'http://10.0.2.2:{args.mock_port}')
         emu.fill('ai-config-key', scenario.key)
+        emu.fill('ai-config-model', 'hdcctl-custom-test-model')
         emu.save_config()
         print('STEP: local AI configuration saved.', flush=True)
         emu.tap('新对话')
-        emu.fill('ai-chat-input', '执行本地脚本工具链回归：新建、查看、修改并删除测试脚本，最后查看脚本列表。不要运行脚本。')
+        emu.fill('ai-chat-input', '执行本地脚本回归：新建、查看、修改并测试脚本，出错后修正再测试，最后删除测试脚本并查看列表。')
         emu.tap('发送')
         print('STEP: waiting for the AI tool loop.', flush=True)
         if not scenario.finished.wait(60):
             raise AssertionError('AI loop did not complete within 60 seconds; verify emulator access to 10.0.2.2')
         if scenario.error:
             raise AssertionError(scenario.error)
-        assert scenario.step == 5, 'not all tools were invoked'
+        assert scenario.step == 8, 'not all tools were invoked'
         for _ in range(5):
             if any(n.get('text') == FINAL_TEXT for n in emu.nodes()):
                 break
@@ -328,9 +348,9 @@ def main() -> int:
             raise AssertionError('AI final response did not reach the chat UI')
         scenario.passed.append('final AI response displayed in chat')
         emu.screenshot('completed-chat')
-        print('PASS: on-device AI loop used all five script tools and retained long content.', flush=True)
+        print('PASS: on-device AI loop used script library and JavaScript tools.', flush=True)
     except Exception as exc:
-        error = str(exc)
+        error = str(exc) or repr(exc)
     finally:
         if config_changed:
             print('STEP: restoring configuration and cleaning temporary test records.', flush=True)
@@ -351,6 +371,7 @@ def main() -> int:
                     emu.tap('停止')
                 emu.config()
                 emu.fill('ai-config-base', DEFAULT_BASE)
+                emu.fill('ai-config-model', 'deepseek-flash')
                 # Preferences save trims whitespace; pasting a space clears the key
                 # without depending on a broken emulator keyboard's Delete key.
                 emu.fill('ai-config-key', ' ')
@@ -366,6 +387,7 @@ def main() -> int:
                 ns = emu.nodes()
                 assert any(n.get('text') == '尚未配置 Key' for n in ns), 'empty-key configuration not restored'
                 assert next(n for n in ns if n.get('id') == 'ai-config-base')['text'] == DEFAULT_BASE
+                assert emu.config_input('ai-config-model')['text'] == 'deepseek-flash'
                 scenario.passed.append('default AI configuration restored after restart')
             except Exception as exc:
                 cleanup_errors.append('AI configuration restore: ' + str(exc))

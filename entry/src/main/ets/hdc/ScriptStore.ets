@@ -6,6 +6,9 @@ import { JT_ARR, JT_NUM, JT_OBJ, JT_STR, JsonParser, JsonVal } from './Json';
 export const SCRIPT_MAX_LENGTH: number = 60000;
 export const SCRIPT_NAME_MAX_LENGTH: number = 40;
 export const SCRIPT_MAX_COUNT: number = 100;
+export const SCRIPT_MAX_BYTES: number = 240000;
+export const EMPTY_INPUT_SCHEMA: string = '{"type":"object","properties":{},"additionalProperties":false}';
+export type ScriptLanguage = 'javascript' | 'steps-v1' | 'unknown';
 const LIBRARY_MAX_BYTES: number = 8 * 1024 * 1024;
 
 export class SavedScript {
@@ -13,6 +16,51 @@ export class SavedScript {
   name: string = '';
   content: string = '';
   updatedAt: number = 0;
+  createdAt: number = 0;
+  revision: number = 1;
+  language: ScriptLanguage = 'unknown';
+  inputSchema: string = EMPTY_INPUT_SCHEMA;
+  apiVersion: number = 1;
+  deletedAt: number = 0;
+  archived: boolean = false;
+  favorite: boolean = false;
+}
+
+export class ScriptWriteInput {
+  name?: string;
+  content?: string;
+  language?: ScriptLanguage;
+  inputSchema?: string;
+  archived?: boolean;
+  favorite?: boolean;
+}
+
+export class ScriptDraft {
+  scriptId: string = 'new';
+  baseRevision: number = 0;
+  name: string = '';
+  content: string = '';
+  language: ScriptLanguage = 'javascript';
+  inputSchema: string = EMPTY_INPUT_SCHEMA;
+  updatedAt: number = 0;
+}
+
+export class ScriptState {
+  scriptId: string = '';
+  key: string = '';
+  valueJson: string = 'null';
+  version: number = 0;
+  updatedAt: number = 0;
+}
+
+export function cloneScript(item: SavedScript): SavedScript {
+  const copy: SavedScript = new SavedScript();
+  copy.id = item.id; copy.name = item.name; copy.content = item.content;
+  copy.updatedAt = item.updatedAt; copy.createdAt = item.createdAt;
+  copy.revision = item.revision; copy.language = item.language; copy.inputSchema = item.inputSchema;
+  copy.apiVersion = item.apiVersion; copy.deletedAt = item.deletedAt;
+  copy.archived = item.archived; copy.favorite = item.favorite;
+  return copy;
 }
 
 class ScriptLibrary {
