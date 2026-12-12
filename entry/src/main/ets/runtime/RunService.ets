@@ -3,6 +3,11 @@ import { relationalStore } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { AppDatabase } from '../storage/AppDatabase';
 
+// Zero means no deadline. A positive value must fit the ArkTS timer and native int32.
+export function validJavaScriptTimeout(ms: number): boolean {
+  return ms === 0 || (Number.isSafeInteger(ms) && ms >= 100 && ms <= 2147483647);
+}
+
 export class RunRequest {
   principalId: string = 'local';
   origin: string = 'app';
@@ -14,7 +19,7 @@ export class RunRequest {
   revision: number = 0;
   parametersJson: string = '{}';
   idempotencyKey: string = '';
-  timeoutMs: number = 120000;
+  timeoutMs: number = 0;
   requiresDevice: boolean = true;
   readOnly: boolean = false;
 }
@@ -188,8 +193,11 @@ export class RunService {
 
   async start(request: RunRequest, executor?: RunExecutor): Promise<RunRecord> {
     await this.initialize();
-    if (!request.principalId || !Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 100 || request.timeoutMs > 3600000) {
-      throw new Error('INVALID_RUN_REQUEST: principalId and timeoutMs (100–3600000) are required');
+    const js: boolean = request.kind === 'script' && request.language === 'javascript';
+    const validTimeout: boolean = js ? validJavaScriptTimeout(request.timeoutMs) :
+      Number.isSafeInteger(request.timeoutMs) && request.timeoutMs >= 100 && request.timeoutMs <= 3600000;
+    if (!request.principalId || !validTimeout) {
+      throw new Error('INVALID_RUN_REQUEST: invalid principalId or timeoutMs');
     }
     if (request.source.length > 60000 || request.parametersJson.length > 60000 || request.idempotencyKey.length > 200) {
       throw new Error('INVALID_RUN_REQUEST: payload too large');
@@ -258,10 +266,12 @@ export class RunService {
     try {
       active.control.checkpoint();
       await this.requireReviewedDevice(run.request);
-      timer = setTimeout((): void => {
-        active.control.requestCancel(true);
-        this.cancel(run.id, run.request.principalId, true).catch((): void => {});
-      }, run.request.timeoutMs);
+      if (run.request.timeoutMs > 0) {
+        timer = setTimeout((): void => {
+          active.control.requestCancel(true);
+          this.cancel(run.id, run.request.principalId, true).catch((): void => {});
+        }, run.request.timeoutMs);
+      }
       if (run.request.requiresDevice && this.acquireLease !== null) { lease = await this.acquireLease(run.request, active.control); }
       // The lease hook may recover an interrupted owner and create the guard.
       // Recheck while owning the lease to close the pre-acquisition race.

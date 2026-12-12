@@ -66,7 +66,7 @@ JavaScript 的实际边界：
 
 - 默认 HAP 使用 QuickJS 2026-06-04，不是 Node.js/浏览器。支持变量、函数、条件、循环、异常、Promise/async、定时器、日志、设备桥和显式 debugPause。
 - SDK 已有 hdc.ui/apps/files/runtime、inputs、state/storage、runId/scriptId，统一代理工具；旧 deviceCall 兼容。包装存在不代表编辑器有类型补全。
-- 原生约束为内存 32 MiB、栈 512 KiB、源码 256 KiB、最多 64 个活动定时器、单次最长 120 秒；异步 runId 不延长时限。仓库另限 60,000 字符/240,000 字节、100 个脚本（含回收站），未达到设计 500 脚本规模。
+- 原生约束为内存 32 MiB、栈 512 KiB、源码 256 KiB、最多 64 个活动定时器、Preview 1 单次最长 120 秒。此后开发版取消了 JavaScript 默认时限，详见 [当前执行参数](mcp-v2-api.md#执行与查询)。仓库另限 60,000 字符/240,000 字节、100 个脚本（含回收站），未达到设计 500 脚本规模。
 - 暂停仍受时限约束；无人值守无交互暂停能力。JS 内嵌套执行/检查脚本明确拒绝。
 - 未实现批准的本地 import 模块、同引擎子脚本复用/循环依赖保护，不承诺 npm 或 Node/browser API。secret-reference 仅格式校验，无执行期安全值解析；外部资源包拒绝导入。
 

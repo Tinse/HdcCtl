@@ -56,6 +56,10 @@
 
 ## 执行与查询
 
+开发版的 `run_javascript` 和 `execute_script`（JavaScript）默认不设运行截止时间。省略 `timeout_ms` 或传 `0` 即可，主动设限时可传 100–2147483647 的整数毫秒值。旧客户端若仍传 `120000`，脚本仍会在两分钟后超时。独立运行可通过 `cancel_run` 或运行中心停止。长任务建议使用异步接口，避免同步请求受客户端网络超时影响。
+
+AI 工具调用仍受当前回合的 30 分钟预算约束。后台系统计划仍保留 90 秒执行时限。`execute_script` 的 `steps-v1` 使用原有的 100–120000 毫秒范围，默认 120000。单次 `hdc.runtime.sleep`、`setTimeout`、`setInterval` 最多接受 2147483647 毫秒，脚本可多次等待。
+
 `execute_script` 的两个互斥来源：
 
 ```json

@@ -1,5 +1,7 @@
 #include "script_napi.h"
 #include "device_queue.h"
+#include <cmath>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 
@@ -56,14 +58,15 @@ void Finished(napi_env env, napi_status status, void *data) {
 }
 napi_value StartMode(napi_env env, napi_callback_info info, bool compileOnly) {
   size_t argc = 3; napi_value args[3]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  std::string source, token; int32_t timeout = 0;
+  std::string source, token; double timeout = 0;
   if (argc != (compileOnly ? 2 : 3) || !Read(env, args[0], source, 256 * 1024) ||
       (!compileOnly && (!Read(env, args[2], token, 128) || token.empty())) ||
-      napi_get_value_int32(env, args[1], &timeout) != napi_ok || timeout < 100 || timeout > 120000) {
+      napi_get_value_double(env, args[1], &timeout) != napi_ok || !std::isfinite(timeout) ||
+      std::trunc(timeout) != timeout || timeout > INT32_MAX || (timeout != 0 && timeout < 100)) {
     napi_throw_type_error(env, nullptr, "无效的脚本或超时时间"); return nullptr;
   }
   auto run = std::make_shared<Run>(); run->source = std::move(source); run->token = std::move(token);
-  run->timeout = timeout; run->compileOnly = compileOnly;
+  run->timeout = static_cast<int32_t>(timeout); run->compileOnly = compileOnly;
   { std::lock_guard<std::mutex> lock(active_mutex);
     if (active) { napi_throw_error(env, nullptr, "已有脚本正在运行"); return nullptr; }
     active = run;

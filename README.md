@@ -25,6 +25,8 @@ HdcCtl 不依赖无障碍服务。App 作为 HDC 客户端，通过本机无线�
 
 JavaScript 由内置 **QuickJS** 执行，支持变量、数值、函数、条件、循环、异常、Promise/async 和受限定时器；运行环境不是 Node.js 或浏览器。`steps-v1` 保留逐行操作兼容格式，两种语言不自动互换。
 
+自 Preview 1 之后的开发版起，脚本页和 MCP 运行 JavaScript 默认不限时。运行中的脚本可以在运行中心停止。MCP 的 `timeout_ms` 省略或填 `0` 均表示不限时，也可指定正整数毫秒数（100–2147483647）。长任务建议用 `execute_script` 获取运行编号，再用 `get_run` 查询。AI 回合和系统计划仍有各自的执行时限。
+
 保存脚本可通过 SDK 访问输入与自己的持久变量。例如为下列脚本传入 `{"amount":"406.31"}`：
 
 ```javascript

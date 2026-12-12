@@ -46,7 +46,7 @@ export function scriptSdk(parametersJson: string, runId: string, scriptId: strin
     'runtime:Object.freeze({' +
     'capabilities:()=>json("get_capabilities"),' +
     'help:(name)=>json("get_tool_help",{name}),' +
-    'sleep:(ms)=>{if(!Number.isFinite(ms)||ms<0||ms>120000)throw new Error("等待时间须为0–120000毫秒");return new Promise(resolve=>setTimeout(resolve,ms));},' +
+    'sleep:(ms)=>{if(!Number.isFinite(ms)||ms<0||ms>2147483647)throw new Error("等待时间须为0–2147483647毫秒");return new Promise(resolve=>setTimeout(resolve,ms));},' +
     'assert:(value,message="断言失败")=>{if(!value)throw new Error(message);},' +
     'log:(message)=>console.log(message)})' +
     '});})();\n';

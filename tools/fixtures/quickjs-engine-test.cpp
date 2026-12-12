@@ -64,7 +64,7 @@ int main() {
   assert(!r.ok && r.error.find("超时") != std::string::npos);
   hdcctl::ScriptEngine timer_cancel;
   std::thread timer_stopper([&] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); timer_cancel.Cancel(); });
-  r = timer_cancel.Run("await new Promise(r=>setTimeout(r, 5000))", 10000);
+  r = timer_cancel.Run("await new Promise(r=>setTimeout(r, 180000))", 0);
   timer_stopper.join();
   assert(!r.ok && r.error.find("停止") != std::string::npos);
   hdcctl::ScriptEngine logging;
@@ -129,12 +129,16 @@ int main() {
   assert(!r.ok && r.error.find("超时") != std::string::npos);
   hdcctl::ScriptEngine cancel;
   std::thread stopper([&] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); cancel.Cancel(); });
-  r = cancel.Run("while(true) {}", 10000);
+  r = cancel.Run("while(true) {}", 0);
   stopper.join();
   assert(!r.ok && r.error.find("停止") != std::string::npos);
   hdcctl::DeviceQueue queue;
+  hdcctl::ScriptEngine long_limit;
+  r = long_limit.Run("6 * 7", 3600001);
+  assert(r.ok && r.value == "42");
   hdcctl::ScriptEngine queued([&](const std::string &method, const std::string &args,
       const std::atomic<bool> &stop, std::chrono::steady_clock::time_point deadline) {
+    assert(deadline == std::chrono::steady_clock::time_point::max());
     return queue.Call(method, args, stop, deadline);
   });
   std::thread device([&] {
@@ -146,7 +150,7 @@ int main() {
     assert(queue.Complete(request->id, {true, "{\"ok\":true}", ""}));
     assert(!queue.Complete(request->id, {true, "{}", ""}));
   });
-  r = queued.Run("(await deviceCall('tap', {x:10})).ok", 1000);
+  r = queued.Run("(await deviceCall('tap', {x:10})).ok", 0);
   device.join();
   assert(r.ok && r.value == "true");
   hdcctl::DeviceQueue cancelled_queue;

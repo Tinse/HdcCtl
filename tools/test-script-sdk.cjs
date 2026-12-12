@@ -90,7 +90,8 @@ function environment(parameters = '{}', scriptId = 'saved-script', runId = 'root
   assert.throws(() => hdc.ui.tap(-1, 2), /INVALID_ARGUMENT/);
   assert.equal(hdc.files.read('/tmp/text'), 'file body'); hdc.files.list('/tmp'); hdc.files.write('/tmp/text', 'body'); hdc.files.stat('/tmp/text'); hdc.files.remove('/tmp/text');
   hdc.runtime.capabilities(); hdc.runtime.help('tap'); await hdc.runtime.sleep(12); assert.deepEqual(env.timers, [12]);
-  assert.throws(() => hdc.runtime.sleep(120001), /等待时间/); assert.throws(() => hdc.runtime.assert(false, 'expected'), /expected/);
+  await hdc.runtime.sleep(180000); assert.deepEqual(env.timers, [12, 180000]);
+  assert.throws(() => hdc.runtime.sleep(2147483648), /等待时间/); assert.throws(() => hdc.runtime.assert(false, 'expected'), /expected/);
   hdc.runtime.log('trace'); assert.deepEqual(env.logs, ['trace']);
   const raw = hdc.call('screenshot'); assert.equal(raw.imageB64, 'image-data');
   console.log('script SDK: PASS (safe immutable inputs, IDs, structured state/CAS, MCP registry mappings, bridge results and runtime helpers)');

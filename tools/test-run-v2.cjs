@@ -232,6 +232,30 @@ class ScheduleToolsAdapter {
   const call = async (name, value) => mcp.callToolPublic(name, args(value));
   const createdScript = JSON.parse((await call('create_script', {name:'Patch fixture',language:'javascript',content:'const a=1;\nconst b=2;\nreturn a+b;'})).text);
   const patchId = createdScript.id;
+  const receivedTimeouts = [];
+  mcp.runJavaScript = async (_source, timeout, stopped) => {
+    receivedTimeouts.push(timeout);
+    await sleep(20);
+    assert(!stopped(), 'unlimited run must not start an immediate cancellation timer');
+    return '{"ok":true}';
+  };
+  for (const opts of [{}, {timeout_ms: 0}, {timeout_ms: 3600001}]) {
+    const direct = await call('run_javascript', {script:'42', ...opts});
+    assert(!direct.isError, direct.text);
+    const asyncRun = await call('execute_script', {script_id:patchId, ...opts});
+    assert(!asyncRun.isError, asyncRun.text);
+    const completed = await runs.wait(asyncRun.runId);
+    assert.equal(completed.state, 'succeeded', completed.result.text);
+    assert.equal(completed.request.timeoutMs, opts.timeout_ms ?? 0);
+  }
+  for (const timeout_ms of [-1, 1, 99, 1.5, 2147483648, 4294967296]) {
+    assert((await call('run_javascript', {script:'42', timeout_ms})).isError);
+    assert((await call('execute_script', {language:'javascript', source:'42', timeout_ms})).isError);
+  }
+  assert.deepEqual(receivedTimeouts, [0, 0, 0, 0, 3600001, 3600001]);
+  assert((await call('execute_script', {language:'steps-v1', source:'delay 1', timeout_ms:0})).isError);
+  mcp.runJavaScript = null;
+  checks.push('unlimited JavaScript, optional long deadlines and invalid timeout rejection');
   function publicScript(item) {
     assert.equal(typeof item.updated_at, 'number');
     assert.equal(typeof item.deleted_at, 'number');
@@ -282,6 +306,8 @@ class ScheduleToolsAdapter {
   assert.equal(JSON.parse((await call('get_run', {run_id:duplicates[0].id,include_source:true})).text).request.source, 'return 42');
   assert(JSON.parse((await call('list_runs', {})).text).every(run => run.request.source === undefined));
   const capabilities = JSON.parse((await call('get_capabilities', {})).text);
+  assert.equal(capabilities.limits.javascript_timeout_default_ms, 0);
+  assert.equal(capabilities.limits.javascript_timeout_zero_unlimited, true);
   assert.equal(capabilities.tool_count, capabilities.tools.length); assert(capabilities.tools.includes('apply_script_patch'));
   assert(capabilities.unsupported.includes('official_tasks_extension'));
   const patchHelp = JSON.parse((await call('get_tool_help', {name:'apply_script_patch'})).text);

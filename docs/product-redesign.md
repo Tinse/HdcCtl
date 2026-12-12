@@ -151,7 +151,7 @@ MCP 页把服务状态、设备状态、授权客户端状态分开。客户端�
 
 现有工具名称继续提供。旧 `run_script` 固定解释 steps-v1，旧 `run_javascript` 固定解释 JavaScript，不因输入猜测而互换。v2 的 `execute_script` 统一运行入口，使用判别联合指定来源：`saved {script_id,revision}` 或 `inline {language,content,api_version}`，附 parameters、idempotency_key、deadline_ms、queue_policy；不能同时传 saved 和 inline。
 
-`execute_script` 默认持久化后立即返回 `run_id`、状态、有效版本和查询方式。`get_run`、`list_runs`、`read_run_events(cursor,limit)`、`cancel_run` 提供后续控制。兼容同步工具保留原有执行截止时间，超时就请求停止并清算在途结果，不能悄悄变成后台继续运行；旧客户端仍收到原有结果结构，增加可选 run_id 与附加结构化信息。异步只改变请求等待方式，不自动延长 QuickJS 当前 120 秒上限；更长工作流须分解成有显式检查点的独立运行。
+`execute_script` 默认持久化后立即返回 `run_id`、状态、有效版本和查询方式。`get_run`、`list_runs`、`read_run_events(cursor,limit)`、`cancel_run` 提供后续控制。同步和异步 JavaScript 默认均不限时，可由调用方传入 timeout_ms 主动设限。手动停止或到达指定时限后停止派发并等待在途操作结束。旧客户端仍收到原有结果结构和附加的运行编号。
 
 脚本管理新增分页/过滤/版本读取/补丁修改、Schema/能力查询、持久变量管理与计划 CRUD。`update_script` 继续要求旧 `expected_updated_at`；服务内部把它映射到单调 revision，保证写入时间单调递增，不能让同一毫秒两次写入共享版本。新接口优先 expected_revision。`apply_script_patch` 整体原子应用并返回新版本与 diff 摘要。
 
@@ -193,7 +193,7 @@ HTTP 明确校验 Origin/Host、请求体字节上限、内容类型、超时、
 
 任务入口先发现相关工具，不每轮注入全部巨型 Schema；工具集在一回合固定版本，需要新组时显式加载。UI 树按应用/文本/区域过滤和分页，日志按 cursor 增量取；资源上限由 capabilities 返回。静态元数据可缓存，屏幕观测在动作/切换后失效，不能缓存上次余额当新结果。
 
-跨层大小边界统一公布：初期保留 60000 字符脚本上限，另做 UTF-8 字节校验；QuickJS 保留现有 32 MiB 内存/512 KiB 栈/64 定时器/120 秒总时限。单个内联工具结果设计上限 128 KiB（含序列化开销），低于当前 256 KiB 桥接边界；超出后返回有界预览、truncated 标记及按游标读取的产物 ID，不把静默截断的 JSON 当完整结果。图片走资源 ID 或独立图像块，避免在 JSON 多层嵌入 Base64。所有限制均需契约测试覆盖中文多字节和超限路径；经测量调整时 API 能力信息同步更新。
+跨层大小边界统一公布：初期保留 60000 字符脚本上限，另做 UTF-8 字节校验；QuickJS 保留现有 32 MiB 内存/512 KiB 栈/64 定时器限制，默认不设 JavaScript 运行截止时间。单个内联工具结果设计上限 128 KiB（含序列化开销），低于当前 256 KiB 桥接边界；超出后返回有界预览、truncated 标记及按游标读取的产物 ID，不把静默截断的 JSON 当完整结果。图片走资源 ID 或独立图像块，避免在 JSON 多层嵌入 Base64。所有限制均需契约测试覆盖中文多字节和超限路径；经测量调整时 API 能力信息同步更新。
 
 效率验收还比较“同一任务正确完成所需的模型轮数、HTTP往返、图片/树字节数、超时和人工修复次数”，使用冷启动与热启动两组场景。不设未经测量的提速百分比。日志与截断上限、输入schema和设备调用权限在所有入口一致执行。
 

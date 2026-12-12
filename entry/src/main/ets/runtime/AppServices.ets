@@ -225,6 +225,7 @@ export class AppServices {
     const request: RunRequest = new RunRequest();
     request.title = selected.name + (draft ? ' · 草稿' : '');
     request.source = selected.content; request.language = selected.language;
+    if (request.language === 'steps-v1') { request.timeoutMs = 120000; }
     request.scriptId = draft ? '' : selected.id; request.revision = draft ? 0 : selected.revision;
     request.parametersJson = ScriptInputs.validate(selected.inputSchema, inputs);
     request.origin = draft ? 'draft' : 'app';
@@ -265,6 +266,7 @@ export class AppServices {
   async manual<T>(title: string, operation: () => Promise<T>, readOnly: boolean = false): Promise<T> {
     await this.initialize();
     const request: RunRequest = new RunRequest(); request.title = title; request.kind = 'manual';
+    request.timeoutMs = 120000;
     request.readOnly = readOnly;
     let value: T | null = null;
     const record: RunRecord = await this.runs.runAndWait(request,

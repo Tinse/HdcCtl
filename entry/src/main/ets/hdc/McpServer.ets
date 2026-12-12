@@ -22,7 +22,7 @@ import { image } from '@kit.ImageKit';
 import { common } from '@kit.AbilityKit';
 import { BackgroundGuard } from '../runtime/BackgroundGuard';
 import { ExecutionCapsule } from '../runtime/ExecutionCapsule';
-import { RunService, RunRequest, RunControl, RunRecord, RunExecutionResult } from '../runtime/RunService';
+import { RunService, RunRequest, RunControl, RunRecord, RunExecutionResult, validJavaScriptTimeout } from '../runtime/RunService';
 import { McpAccess, McpClient, CreatedMcpClient } from './McpAccess';
 import { validateToolArguments, jsonValueText } from './ToolValidation';
 import { wifiManager } from '@kit.ConnectivityKit';
@@ -255,14 +255,14 @@ const TOOLS: ToolDef[] = [
     'text x y "文本" | start bundle ability | kill bundle | screen | shell 命令。返回每行执行结果。',
     obj(strP('script', ''), '"script"')),
   tool('脚本', 'run_javascript', '运行 JavaScript：使用 await deviceCall("工具名", {参数}) 调用本机工具，console.log 输出日志。保存不等于运行；仅在用户要求执行时调用。',
-    obj(strP('script', 'JavaScript 源码') + ',' + intP('timeout_ms', '超时 100–120000 毫秒，默认 120000'), '"script"')),
+    obj(strP('script', 'JavaScript 源码') + ',' + intP('timeout_ms', '省略或 0 表示不限时。可指定 100–2147483647 毫秒'), '"script"')),
   tool('脚本', 'check_javascript', '仅检查 JavaScript 语法，不运行脚本或调用设备工具；返回语法错误及行号。',
     obj(strP('script', 'JavaScript 源码'), '"script"')),
   tool('脚本', 'wait', '等待指定毫秒（≤10000），用于等待动画/页面加载。', obj(intP('ms', '默认 500'))),
   tool('运行', 'execute_script', '创建异步运行并立即返回持久 run_id。使用 script_id/revision 运行保存版本，或 language/source 运行内联脚本；两种来源互斥。使用 get_run/read_run_events 查看结果。idempotency_key 在同一客户端内去重；同键不同请求拒绝。',
     obj(strP('script_id', '保存脚本ID') + ',' + intP('revision', '固定版本，省略读取当前版本') + ',' +
       strP('language', 'javascript 或 steps-v1') + ',' + strP('source', '内联源码') + ',"parameters":{"type":"object"},' +
-      strP('idempotency_key', '可选幂等键') + ',' + intP('timeout_ms', '100–120000，默认120000'))),
+      strP('idempotency_key', '可选幂等键') + ',' + intP('timeout_ms', 'JavaScript 省略或 0 表示不限时，可指定 100–2147483647 毫秒。步骤脚本 100–120000 毫秒，默认 120000'))),
   tool('运行', 'get_run', '读取当前客户端拥有的运行状态、结果及输入元数据。默认省略源码；include_source=true返回不可变源码快照。',
     obj(strP('run_id', '') + ',' + boolP('include_source', '默认false'), '"run_id"')),
   tool('运行', 'list_runs', '列出当前客户端拥有的持久运行记录，默认省略源码；include_source=true包含源码快照。',
@@ -409,6 +409,12 @@ function argNum(a: JsonVal | null, key: string, def: number): number {
     return isNaN(n) ? def : n;
   }
   return def;
+}
+
+function javaScriptTimeout(args: JsonVal | null): number {
+  const ms: number = argNum(args, 'timeout_ms', 0);
+  if (!validJavaScriptTimeout(ms)) { throw new Error('INVALID_ARGUMENT: timeout_ms 必须为 0 或 100–2147483647 的整数'); }
+  return ms;
 }
 
 function argStr(a: JsonVal | null, key: string, def: string): string {
@@ -670,7 +676,7 @@ export class McpServer {
         !(name === 'screenshot' && argStr(args, 'save_path', '').length > 0) && !(name === 'hilog' && argBool(args, 'clear', false));
       request.title = name; request.language = name === 'run_script' ? 'steps-v1' : 'javascript';
       request.source = request.kind === 'script' ? scriptString(args, 'script') : '';
-      request.timeoutMs = name === 'run_javascript' ? argNum(args, 'timeout_ms', 120000) : 360000;
+      request.timeoutMs = name === 'run_javascript' ? javaScriptTimeout(args) : 360000;
       let actual: ToolOut | null = null;
       const record: RunRecord = await this.runService.start(request, async (_request: RunRequest, owned: RunControl): Promise<RunExecutionResult> => {
         owned.setStopObserver(stopFlag);
@@ -733,8 +739,6 @@ export class McpServer {
     const request: RunRequest = new RunRequest();
     request.principalId = principal; request.origin = principal === 'local' ? 'app' : 'mcp';
     request.kind = 'script'; request.scriptId = argStr(args, 'script_id', '');
-    request.timeoutMs = argNum(args, 'timeout_ms', 120000);
-    if (request.timeoutMs < 100 || request.timeoutMs > 120000) { throw new Error('INVALID_ARGUMENT: timeout_ms 必须为100–120000'); }
     request.idempotencyKey = argStr(args, 'idempotency_key', '');
     const parameters: JsonVal | null = args === null ? null : args.get('parameters');
     request.parametersJson = parameters === null ? '{}' : jsonValueText(parameters);
@@ -753,7 +757,13 @@ export class McpServer {
     }
     if (request.language !== 'javascript' && request.language !== 'steps-v1') { throw new Error('SCRIPT_LANGUAGE_REQUIRED'); }
     if (!request.source.trim() || request.source.length > 60000) { throw new Error('INVALID_ARGUMENT: 源码不能为空且不得超过60000字符'); }
-    if (request.language === 'steps-v1') { await this.authorizeSteps(request.source, principal); }
+    if (request.language === 'steps-v1') {
+      request.timeoutMs = argNum(args, 'timeout_ms', 120000);
+      if (request.timeoutMs < 100 || request.timeoutMs > 120000) { throw new Error('INVALID_ARGUMENT: 步骤脚本 timeout_ms 必须为100–120000'); }
+      await this.authorizeSteps(request.source, principal);
+    } else {
+      request.timeoutMs = javaScriptTimeout(args);
+    }
     return request;
   }
 
@@ -787,7 +797,8 @@ export class McpServer {
           ',"script_languages":["javascript","steps-v1"],"javascript_runner_ready":' + (this.runJavaScript !== null) +
           ',"script_features":["immutable_revisions","atomic_exact_patch","input_schema","persistent_json_state_cas","trash_restore","import_export"],' +
           '"run_features":["durable_run_id","principal_isolation","idempotency_key","event_cursor","single_run_cancel","unknown_effect_review_guard"],' +
-          '"limits":{"script_source_chars":60000,"async_script_timeout_ms":120000,"active_runs_per_client":32,"patches_per_update":100,"state_value_bytes":16384},' +
+          '"limits":{"script_source_chars":60000,"async_script_timeout_ms":0,"javascript_timeout_default_ms":0,"javascript_timeout_zero_unlimited":true,' +
+          '"javascript_explicit_timeout_max_ms":2147483647,"steps_v1_async_timeout_ms":120000,"active_runs_per_client":32,"patches_per_update":100,"state_value_bytes":16384},' +
           '"scheduling":' + this.scheduling().capabilities() + ',' +
           '"unsupported":["official_tasks_extension","subscriptions_listen","sse_progress_stream","nested_javascript_execution","external_script_resources","recurring_schedules"],' +
           '"compatibility":{"delete_script":"permanent","trash_script":"recoverable","list_script_revisions":"alias_of_list_script_versions","list_script_state":"get_script_state_without_key"}}';
@@ -1642,8 +1653,7 @@ export class McpServer {
       if (name === 'run_javascript') {
         const source: string = scriptString(args, 'script');
         if (source.trim().length === 0) { throw new Error('参数 script 不能为空'); }
-        const timeout: number = argNum(args, 'timeout_ms', 120000);
-        if (!Number.isInteger(timeout) || timeout < 100 || timeout > 120000) { throw new Error('timeout_ms 必须为 100–120000 的整数'); }
+        const timeout: number = javaScriptTimeout(args);
         if (this.runJavaScript === null) { throw new Error('JavaScript 执行器尚未初始化'); }
         if (stopFlag()) { throw new Error('脚本请求已取消'); }
         out.text = await this.runJavaScript(source, timeout, stopFlag, control);

@@ -645,7 +645,7 @@ export struct ScriptWorkspace {
             }
           }.width('100%')
           if (this.debugPaused) {
-            Text('脚本已暂停 · 总执行时限仍在计时').fontSize(13).fontColor($r('app.color.v2_warning')).width('100%')
+            Text('脚本已暂停 · 可继续或停止').fontSize(13).fontColor($r('app.color.v2_warning')).width('100%')
             Text(this.debugSnapshot).id('script-debug-snapshot').fontSize(12).fontFamily('monospace')
               .fontColor($r('app.color.v2_text')).width('100%').maxLines(8).textOverflow({ overflow: TextOverflow.Ellipsis })
             Button('继续执行').id('script-debug-continue').height(48).width('100%')
@@ -822,7 +822,7 @@ export struct ScriptWorkspace {
         }
         Text('JavaScript 示例：await deviceCall("tap", {x: 100, y: 200})；可用 setTimeout / setInterval。设备工具返回 text 和 imageB64。')
           .fontSize(12).fontColor($r('app.color.v2_muted')).width('100%')
-        Text('手动暂停示例：debugPause("检查", {count})；只显示传入的变量，超时仍会停止。')
+        Text('JavaScript 默认不限时，可随时停止。用 debugPause("检查", {count}) 暂停并查看传入的变量。')
           .fontSize(12).fontColor($r('app.color.v2_muted')).width('100%')
         Column({ space: 8 }) {
           Text('一次性定时运行 JavaScript').fontSize(15).fontColor($r('app.color.v2_text')).width('100%')

@@ -109,7 +109,7 @@ struct ScriptBridge {
     double delay = 0;
     if (argc > 1 && JS_ToFloat64(ctx, &delay, argv[1]) < 0) return JS_EXCEPTION;
     if (!std::isfinite(delay) || delay < 0) delay = 0;
-    delay = std::min(delay, 120000.0);
+    if (delay > INT32_MAX) return JS_ThrowRangeError(ctx, "定时器延迟超出范围");
     if (env->timers.size() + (env->active_interval ? 1 : 0) >= 64 || env->next_id > 2147483647U)
       return JS_ThrowRangeError(ctx, "定时器数量或编号超出限制");
     int64_t ms = static_cast<int64_t>(delay);
@@ -181,10 +181,11 @@ ScriptLog ScriptEngine::LogSnapshot() {
 
 ScriptResult ScriptEngine::Run(const std::string &source, int timeout_ms, bool compile_only) {
   ScriptResult out;
-  if (source.size() > 256 * 1024 || timeout_ms < 100 || timeout_ms > 120000) {
+  if (source.size() > 256 * 1024 || (timeout_ms != 0 && timeout_ms < 100)) {
     out.error = "脚本大小或超时时间超出限制"; return out;
   }
-  deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  deadline_ = timeout_ms == 0 ? std::chrono::steady_clock::time_point::max()
+                              : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   JSRuntime *rt = JS_NewRuntime();
   if (!rt) { out.error = "无法创建脚本运行时"; return out; }
   JS_SetMemoryLimit(rt, 32 * 1024 * 1024);

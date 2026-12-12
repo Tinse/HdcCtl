@@ -33,7 +33,7 @@ export class JavaScriptRunner {
     finally { this.running = false; }
   }
 
-  async run(source: string, mcp: McpServer, timeoutMs: number = 120000,
+  async run(source: string, mcp: McpServer, timeoutMs: number = 0,
     stopFlag: () => boolean = (): boolean => false,
     allowTool: (name: string) => boolean = (_name: string): boolean => true,
     preflight: () => Promise<void> = async (): Promise<void> => {},
