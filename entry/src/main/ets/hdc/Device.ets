@@ -5,7 +5,7 @@
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { HdcClient } from './HdcClient';
-import { JT_ARR, JT_OBJ, JsonParser, JsonVal, parseBounds } from './Json';
+import { JT_ARR, JT_BOOL, JT_OBJ, JsonParser, JsonVal, parseBounds } from './Json';
 
 const TMP: string = '/data/local/tmp/hdcctl_';
 
@@ -15,7 +15,11 @@ export class ScreenShot {
   height: number = 0;
   rawBytes: number = 0;
   costMs: number = 0;
+  startedAt: number = 0;
   takenAt: number = 0;
+  transferredAt: number = 0;
+  decodedAt: number = 0;
+  format: string = '';
 }
 
 export class UiNode {
@@ -29,6 +33,10 @@ export class UiNode {
   y2: number = 0;
   clickable: boolean = false;
   depth: number = 0;
+  attributes: JsonVal = new JsonVal();
+  visible: boolean = true;
+  windowIndex: number = 0;
+  parentIndex: number = -1;
 
   cx(): number {
     return Math.floor((this.x1 + this.x2) / 2);
@@ -45,15 +53,7 @@ export class ForegroundApp {
   raw: string = '';
 }
 
-function stripWs(s: string): string {
-  let out: string = '';
-  for (const ch of s) {
-    if (ch !== ' ' && ch !== '\n' && ch !== '\r' && ch !== '\t') {
-      out += ch;
-    }
-  }
-  return out;
-}
+
 
 export function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, `'\\''`) + "'";
@@ -147,56 +147,99 @@ export class Device {
     return this.checkedShell('uitest uiInput inputText ' + x + ' ' + y + ' ' + shellQuote(text));
   }
 
-  /** savePath 非空时把 PNG 复制到该设备路径保留（否则截完即删） */
-  async screenShot(savePath: string = ''): Promise<ScreenShot> {
-    const t0: number = Date.now();
-    const shot: ScreenShot = new ScreenShot();
-    const path: string = TMP + (this.seq++ % 2) + '.png';
-    await this.checkedShell('rm -f ' + path + ' && uitest screenCap -p ' + path, 20000);
-    const b64: string = await this.client.shell('cat ' + path + ' | base64', 90000);
-    const clean: string = stripWs(b64);
-    if (clean.length < 200) {
-      throw new Error('截屏失败: ' + b64.substring(0, 300));
+  onTransfer: ((file: string, received: number, total: number) => void) | null = null;
+
+  private async readFile(path: string, size: number): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(size) || size < 1 || size > 32 * 1024 * 1024) {
+      throw new Error('DEVICE_COMMAND_FAILED: 无效的设备文件大小 ' + size);
     }
-    if (savePath.length > 0) {
-      await this.checkedShell('cp ' + path + ' ' + shellQuote(savePath), 20000);
-    }
-    const bytes: Uint8Array = new util.Base64Helper().decodeSync(clean);
-    const ab: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const src: image.ImageSource = image.createImageSource(ab);
-    const info: image.ImageInfo = await src.getImageInfo();
-    shot.width = info.size.width;
-    shot.height = info.size.height;
-    shot.pixelMap = await src.createPixelMap();
-    shot.rawBytes = bytes.length;
-    shot.takenAt = Date.now();
-    shot.costMs = shot.takenAt - t0;
-    await this.client.shell('rm -f ' + path).catch((_e: Error) => {
+    const bytes: Uint8Array = await this.client.shellBytes('cat ' + path, 30000, (received: number): void => {
+      if (this.onTransfer !== null) { this.onTransfer(path, received, size); }
     });
+    if (bytes.length !== size) { throw new Error('DEVICE_COMMAND_FAILED: 文件传输不完整 ' + bytes.length + '/' + size); }
+    return bytes;
+  }
+
+  /** OCR uses device JPEG. Saved screenshots and template matching stay lossless. */
+  async screenShot(savePath: string = '', fast: boolean = false): Promise<ScreenShot> {
+    const shot: ScreenShot = new ScreenShot();
+    shot.startedAt = Date.now();
+    const jpeg: boolean = fast && !savePath;
+    const path: string = TMP + shot.startedAt + '_' + this.seq++ + (jpeg ? '.jpeg' : '.png');
+    try {
+      let size: number = 0;
+      try {
+        const capture: string = jpeg ? 'snapshot_display -f ' : 'uitest screenCap -p ';
+        size = Number((await this.checkedShell(capture + path + ' >/dev/null && wc -c < ' + path, 20000)).trim());
+        if (!Number.isSafeInteger(size) || size < 100) { throw new Error('DEVICE_COMMAND_FAILED: 截图文件不可用'); }
+      } catch (failure) {
+        if (!jpeg || !(failure as Error).message.startsWith('DEVICE_COMMAND_FAILED:')) { throw failure as Error; }
+        const fallback: ScreenShot = await this.screenShot('', false);
+        fallback.startedAt = shot.startedAt;
+        fallback.costMs = Date.now() - shot.startedAt;
+        return fallback;
+      }
+      shot.takenAt = Date.now();
+      shot.format = jpeg ? 'jpeg' : 'png';
+      const bytes: Uint8Array = await this.readFile(path, size);
+      shot.transferredAt = Date.now();
+      shot.rawBytes = bytes.length;
+      if (savePath) { await this.checkedShell('cp ' + path + ' ' + shellQuote(savePath), 20000); }
+      const ab: ArrayBuffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ?
+        bytes.buffer as ArrayBuffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      const src: image.ImageSource = image.createImageSource(ab);
+      try {
+        const info: image.ImageInfo = await src.getImageInfo();
+        shot.width = info.size.width;
+        shot.height = info.size.height;
+        shot.pixelMap = await src.createPixelMap({ desiredPixelFormat: image.PixelMapFormat.RGBA_8888, editable: true });
+        shot.decodedAt = Date.now();
+      } finally { try { await src.release(); } catch (_) {} }
+    } finally {
+      await this.client.shell('rm -f ' + path, 5000).catch((_e: Error) => {});
+    }
+    shot.costMs = Date.now() - shot.startedAt;
     return shot;
   }
 
-  async uiTree(): Promise<UiNode[]> {
-    const path: string = TMP + 'layout.json';
-    await this.checkedShell('rm -f ' + path + ' && uitest dumpLayout -p ' + path, 30000);
-    const text: string = await this.checkedShell('cat ' + path, 60000);
-    const parser: JsonParser = new JsonParser();
-    const root: JsonVal = parser.parse(text);
-    if (!parser.valid() || root.type !== JT_OBJ) { throw new Error('DEVICE_COMMAND_FAILED: 控件树不是有效 JSON 对象'); }
-    const nodes: UiNode[] = [];
-    this.walk(root, 0, nodes);
-    await this.client.shell('rm -f ' + path).catch((_e: Error) => {
-    });
-    return nodes;
+  async uiTree(mode: string = 'default'): Promise<UiNode[]> {
+    if (!['default', 'extended', 'unfiltered'].includes(mode)) { throw new Error('INVALID_ARGUMENT: mode'); }
+    const flag: string = mode === 'extended' ? '-a ' : mode === 'unfiltered' ? '-i ' : '';
+    const path: string = TMP + 'layout_' + Date.now() + '_' + this.seq++ + '.json';
+    try {
+      const size: number = Number((await this.checkedShell('uitest dumpLayout ' + flag + '-p ' + path +
+        ' >/dev/null && wc -c < ' + path, 30000)).trim());
+      if (!Number.isSafeInteger(size) || size < 1) { throw new Error('DEVICE_COMMAND_FAILED: 控件树不是有效 JSON 对象'); }
+      const bytes: Uint8Array = await this.readFile(path, size);
+      const text: string = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(bytes);
+      const parser: JsonParser = new JsonParser();
+      const root: JsonVal = parser.parse(text);
+      const windows: JsonVal[] = root.type === JT_ARR && mode === 'unfiltered' ? root.arr : [root];
+      if (!parser.valid() || !windows.length || windows.some((v: JsonVal): boolean => v.type !== JT_OBJ)) {
+        throw new Error('DEVICE_COMMAND_FAILED: 控件树不是有效 JSON 对象或窗口列表');
+      }
+      const nodes: UiNode[] = [];
+      for (let i: number = 0; i < windows.length; i++) { this.walk(windows[i], 0, nodes, i, -1, true); }
+      return nodes;
+    } finally { await this.client.shell('rm -f ' + path, 5000).catch((_e: Error) => {}); }
   }
 
-  private walk(v: JsonVal, depth: number, out: UiNode[]): void {
+  private walk(v: JsonVal, depth: number, out: UiNode[], windowIndex: number, parent: number, visible: boolean): void {
     if (v.type !== JT_OBJ) {
       return;
     }
     const attrs: JsonVal | null = v.get('attributes');
     if (attrs !== null && attrs.type === JT_OBJ) {
       const n: UiNode = new UiNode();
+      n.attributes = attrs;
+      n.windowIndex = windowIndex;
+      n.parentIndex = parent;
+      const opacity: string = attrs.getStr('opacity');
+      const visibility: JsonVal | null = attrs.get('visible');
+      n.visible = visible && attrs.getStr('visible') !== 'false' && !(visibility !== null &&
+        visibility.type === JT_BOOL && !visibility.bool) && !(opacity.length > 0 && Number(opacity) === 0);
+      visible = n.visible;
+      parent = out.length;
       n.text = attrs.getStr('text');
       n.type = attrs.getStr('type');
       n.id = attrs.getStr('id');
@@ -215,7 +258,7 @@ export class Device {
     const children: JsonVal | null = v.get('children');
     if (children !== null && children.type === JT_ARR) {
       for (const c of children.arr) {
-        this.walk(c, depth + 1, out);
+        this.walk(c, depth + 1, out, windowIndex, parent, visible);
       }
     }
   }

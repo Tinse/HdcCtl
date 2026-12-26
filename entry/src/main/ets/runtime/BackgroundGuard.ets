@@ -27,6 +27,8 @@ class BackgroundDiagnostics {
   notificationId: number = -1;
   transientRequestId: number = -1;
   remainingMs: number = 0;
+  lastTransferUpdate: number = 0;
+  transferUpdates: number = 0;
   cleanupPending: boolean = false;
   sdkApiVersion: number = 0;
   deviceType: string = '';
@@ -66,6 +68,11 @@ export class BackgroundGuard {
   private transientAttempted: boolean = false;
   private transientTimer: number = -1;
   private transientGeneration: number = 0;
+  private lastTransferUpdate: number = 0;
+  private lastTransferAttempt: number = 0;
+  private transferUpdates: number = 0;
+  private reportedFile: string = '';
+  private reporting: Promise<void> = Promise.resolve();
 
   static getInstance(): BackgroundGuard {
     return BackgroundGuard.instance;
@@ -202,6 +209,42 @@ export class BackgroundGuard {
     return this.foreground ? '后台保护未激活' : '无后台保护 · 可能冻结，回前台重试';
   }
 
+  // Report only measured bytes of a real HDC file. No idle heartbeat, simulated
+  // progress or task restart. Sample one file per 30s and finish that file.
+  reportTransfer(file: string, received: number, total: number): void {
+    if (this.activeMode !== 'dataTransfer' || !this.continuousActive() || this.notificationId < 0 ||
+      !this.needed() || total <= 0 || received <= 0 || received > total) { return; }
+    const now: number = Date.now();
+    if (file !== this.reportedFile) {
+      if (this.lastTransferAttempt && now - this.lastTransferAttempt < 30000) { return; }
+      this.reportedFile = file;
+      this.lastTransferAttempt = now;
+    } else if (received !== total) { return; }
+    const id: number = this.notificationId;
+    const task: number = this.taskId;
+    const progress: number = Math.floor(100 * received / total);
+    const label: string = file.endsWith('.json') ? '控件树' : '屏幕图像';
+    const detail: string = label + ' · ' + Math.ceil(received / 1024) + ' / ' + Math.ceil(total / 1024) + ' KiB';
+    this.reporting = this.reporting.then(async (): Promise<void> => {
+      if (id !== this.notificationId || task !== this.taskId || !this.continuousActive() || !this.needed()) { return; }
+      const notification: notificationManager.NotificationRequest = {
+        id: id, notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
+        content: {
+          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
+          systemLiveView: { typeCode: 8, title: 'HdcCtl 设备传输', text: detail }
+        },
+        template: { name: 'downloadTemplate', data: { title: 'HdcCtl 设备传输', fileName: detail, progressValue: progress } }
+      };
+      await notificationManager.publish(notification);
+      if (id === this.notificationId && task === this.taskId) {
+        this.lastTransferUpdate = Date.now();
+        this.transferUpdates++;
+      }
+    }).catch((error: BusinessError): void => {
+      if (id === this.notificationId && task === this.taskId) { this.recordError('更新设备传输进度失败', error); }
+    });
+  }
+
   diagnosticsJson(): string {
     const info: BackgroundDiagnostics = new BackgroundDiagnostics();
     info.requestedMode = this.mode;
@@ -214,6 +257,8 @@ export class BackgroundGuard {
     info.notificationId = this.notificationId;
     info.transientRequestId = this.transientId;
     info.remainingMs = this.remainingMs();
+    info.lastTransferUpdate = this.lastTransferUpdate;
+    info.transferUpdates = this.transferUpdates;
     info.cleanupPending = this.cleanupPending;
     info.sdkApiVersion = deviceInfo.sdkApiVersion;
     info.deviceType = deviceInfo.deviceType;
@@ -332,6 +377,10 @@ export class BackgroundGuard {
       this.activeMode = mode;
       this.taskId = task.continuousTaskId ?? -1;
       this.notificationId = task.notificationId;
+      this.lastTransferAttempt = 0;
+      this.lastTransferUpdate = 0;
+      this.transferUpdates = 0;
+      this.reportedFile = '';
       this.suspended = false;
       this.log('started mode=' + mode + ' taskId=' + this.taskId);
       return true;
@@ -517,7 +566,8 @@ export class BackgroundGuard {
     this.suspended = false;
     this.stopLocation();
     this.noteError('系统取消连续任务 reason=' + info.reason +
-      (info.detailedReason === undefined ? '' : ' detailedReason=' + info.detailedReason));
+      (info.detailedReason === undefined ? '' : ' detailedReason=' + info.detailedReason) +
+      (info.detailedReason === 12 ? ' 数据传输进度未更新，请回前台恢复' : ''));
     // No continuous-task retry loop after a system/user cancellation.
     this.requestTransient();
     this.publish();

@@ -66,6 +66,8 @@ export class PendingCommand {
   channelId: number = 0;
   payload: Uint8Array = new Uint8Array(0);
   chunks: Uint8Array[] = [];
+  received: number = 0;
+  progress: ((received: number) => void) | null = null;
   timer: number = -1;
   resolve: (out: Uint8Array) => void = (_out: Uint8Array) => {
   };
@@ -375,6 +377,10 @@ export class HdcClient {
       if (p !== null && p.channelId === f.channelId) {
         if (f.payload.length > 0) {
           p.chunks.push(f.payload);
+          p.received += f.payload.length;
+          if (p.progress !== null) {
+            try { p.progress(p.received); } catch (_) { /* Notification failures must not break the channel. */ }
+          }
         }
       } else if (f.payload.length > 0) {
         const text: string = utf8Decode(f.payload);
@@ -456,8 +462,9 @@ export class HdcClient {
   // ---------------- 命令 ----------------
 
   /** 执行 shell 命令，返回原始字节 */
-  shellBytes(cmd: string, timeoutMs: number = 30000): Promise<Uint8Array> {
-    return this.send(CMD_UNITY_EXECUTE, utf8Encode(cmd + '\n'), timeoutMs);
+  shellBytes(cmd: string, timeoutMs: number = 30000,
+    progress: ((received: number) => void) | null = null): Promise<Uint8Array> {
+    return this.send(CMD_UNITY_EXECUTE, utf8Encode(cmd + '\n'), timeoutMs, progress);
   }
 
   /** 执行 shell 命令，返回文本 */
@@ -472,7 +479,8 @@ export class HdcClient {
   }
 
   /** 发送任意命令帧并等待 CHANNEL_CLOSE */
-  send(command: number, payload: Uint8Array, timeoutMs: number = 30000): Promise<Uint8Array> {
+  send(command: number, payload: Uint8Array, timeoutMs: number = 30000,
+    progress: ((received: number) => void) | null = null): Promise<Uint8Array> {
     return new Promise<Uint8Array>((resolve: (u: Uint8Array) => void, reject: (e: Error) => void) => {
       if (!this.isReady()) {
         reject(new Error('hdc 未连接: ' + this.stateMsg));
@@ -484,6 +492,7 @@ export class HdcClient {
       p.connectionGeneration = this.connectionGeneration;
       p.command = command;
       p.payload = payload;
+      p.progress = progress;
       p.channelId = this.nextChannel++;
       p.resolve = resolve;
       p.reject = reject;

@@ -8,6 +8,12 @@
 
 `get_tool_help {"name":"apply_script_patch"}` 返回注册表中该工具的完整定义。不存在或未授权的工具返回 `TOOL_NOT_AVAILABLE`。当前不声明官方 Tasks 扩展、`subscriptions/listen`、SSE 进度流、嵌套 JavaScript 执行或外部脚本资源导入能力。
 
+## 观察界面
+
+- 首次请求 `screenshot {"scale":0.5,"if_hash":""}` 得到 JPEG 和文本中的 `image_hash`。下次使用相同缩放比例，把该值作为 `if_hash` 传入。手机仍会采集和编码，字节一致时返回 `unchanged=true` 并省略图片。没有本地副本时请重新请求完整图片。独立截图运行记录只保留文字与状态。
+- `get_ui_tree {"raw":true,"mode":"extended","max_nodes":100}` 返回含原始 `attributes` 的 JSON。把 `next_offset` 作为下一次的 `offset`，直到它为 `null`。每次请求都会重新读取界面，界面变化后请从头获取。
+- `mode` 默认为 `default`。`extended` 请求字体信息，`unfiltered` 包含隐藏控件且强制使用 JSON，适合诊断。执行动作前仍需确认节点可见、位置正确。
+
 ## 脚本生命周期
 
 | 工具 | 主要参数 | 行为 |

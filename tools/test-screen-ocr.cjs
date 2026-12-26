@@ -68,6 +68,8 @@ function setup(config = {}) {
   const options = value => sandbox.exports.screenOcrOptions(parse(value));
   const mcpSandbox = { exports: {}, require: name => name === './ScreenOcr' ? sandbox.exports :
     name === './Json' ? json.exports : name === './HdcClient' ? { errText: error => error.message } :
+      name === '../runtime/RunService' ? {RunService:{get:()=>({})}} :
+      name === './McpAccess' ? {McpAccess:class {}} :
       name === '@kit.ArkTS' ? { util: { TextEncoder, TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } } } : {},
     setTimeout, clearTimeout };
   vm.runInNewContext(mcpCode, mcpSandbox);
@@ -75,7 +77,8 @@ function setup(config = {}) {
   mcp.ensureHdc = async () => { state.ensureHdc++; };
   return { state, service, options, parse, mcp,
     recognize: (value = {}, cancelled = () => false) => service.recognize(device, options(value), cancelled),
-    call: (value = {}, cancelled = () => false) => mcp.callToolPublic('screen_ocr', parse(value), cancelled),
+    // OCR adapter only; persistent dispatch is exercised by test-run-v2.cjs.
+    call: (value = {}, cancelled = () => false) => mcp.callTool('screen_ocr', parse(value), cancelled),
   };
 }
 const cases = [];
@@ -152,7 +155,8 @@ test('bad boxes are skipped, valid boxes are clipped and output is explicitly bo
   assert.ok(bounded.text.length <= 12005); assert.equal(bounded.truncated, true);
 });
 test('real MCP tool exposes matching schema, structured coordinates and forwards cancellation', async () => {
-  const t = setup(); const tools = JSON.parse(t.mcp.toolsJsonForLlm()); assert.equal(tools.length, 43);
+  const t = setup(); const tools = JSON.parse(t.mcp.toolsJsonForLlm());
+  assert.equal(new Set(tools.map(tool=>tool.function.name)).size, tools.length);
   const schema = tools.find(tool => tool.function.name === 'screen_ocr').function.parameters;
   assert.equal(schema.additionalProperties, false); assert.deepEqual(schema.properties.roi.required, ['x', 'y', 'width', 'height']);
   const output = await t.call({ roi: { x: 10, y: 20, width: 500, height: 500 } });

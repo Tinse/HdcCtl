@@ -162,6 +162,13 @@ export class RunService {
   private pendingReviewGuard: RunReviewGuard | null = null;
 
   private constructor(context: common.Context) { this.db = AppDatabase.get(context); }
+  deviceBusy(): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.record.request.requiresDevice && !runIsTerminal(pending.record.state)) { return true; }
+    }
+    return false;
+  }
+
   static get(context: common.Context): RunService {
     if (RunService.instance === null) { RunService.instance = new RunService(context); }
     return RunService.instance;

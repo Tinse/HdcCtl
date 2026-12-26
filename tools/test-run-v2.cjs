@@ -214,7 +214,13 @@ class ScheduleToolsAdapter {
   let cancelled = false; const delay = scripts.execScript(device, 'delay 2000\nback', () => cancelled); setTimeout(() => { cancelled = true; }, 20);
   const delayed = await delay; assert.equal(delayed.length, 1); assert.equal(delayed[0].ok, false);
   checks.push('strict full-step parsing, fail-stop and cancellable delay');
-  const { McpServer } = load('hdc/McpServer', { '@kit.NetworkKit': {}, '@kit.ArkTS': kit, '@kit.ImageKit': {}, '@kit.AbilityKit': {},
+  const captureState = {fail:'', pixelsReleased:0, packersReleased:0, fast:[]};
+  const imageKit = {image:{createImagePacker() {
+    if(captureState.fail==='create')throw Error('create failed');
+    return {async packing(){if(captureState.fail==='packing')throw Error('packing failed');return new Uint8Array(128*1024).buffer;},
+      async release(){captureState.packersReleased++;}};
+  }}};
+  const { McpServer } = load('hdc/McpServer', { '@kit.NetworkKit': {}, '@kit.ArkTS': kit, '@kit.ImageKit': imageKit, '@kit.AbilityKit': {}, '@kit.CryptoArchitectureKit': cryptokit,
     '../runtime/RunService': runModule, './McpAccess': access, './ToolValidation': validation,
     '../runtime/BackgroundGuard': { BackgroundGuard: { getInstance: () => ({ isRunning: () => false }) } },
     '../runtime/ExecutionCapsule': {}, '@kit.ConnectivityKit': { wifiManager: { getIpInfo: () => ({ ipAddress: 0 }) } }, '@kit.ArkUI': {}, '@kit.BasicServicesKit': {},
@@ -230,6 +236,30 @@ class ScheduleToolsAdapter {
   });
   assert.equal(managementFailure.result.effectStatus, 'confirmed'); assert.equal(await runs.getReviewGuard(), null);
   const call = async (name, value) => mcp.callToolPublic(name, args(value));
+  device.screenShot = async (path,fast) => {
+    captureState.fast.push([path,fast]);
+    return {width:1080,height:2340,pixelMap:{
+      async scale(){if(captureState.fail==='scale')throw Error('scale failed');},
+      async release(){captureState.pixelsReleased++;}}};
+  };
+  for(const stage of ['scale','create','packing']) {
+    captureState.fail=stage;
+    const pixels=captureState.pixelsReleased, packers=captureState.packersReleased;
+    await assert.rejects(mcp.screenshotB64(.5,''),/failed/);
+    assert.equal(captureState.pixelsReleased,pixels+1);
+    assert.equal(captureState.packersReleased,packers+(stage==='packing'?1:0));
+  }
+  captureState.fail='';
+  const picture=await call('screenshot',{scale:.5,if_hash:''});
+  assert(!picture.isError,picture.text);assert(picture.imageB64.length>100000);
+  const imageHash=/image_hash=([0-9a-f]{64})/.exec(picture.text)[1];
+  assert.equal((await runs.get(picture.runId)).result.imageB64,'','screenshot bytes must not enter durable history');
+  const unchanged=await call('screenshot',{scale:.5,if_hash:imageHash});
+  assert(!unchanged.isError,unchanged.text);assert.equal(unchanged.imageB64,'');assert(unchanged.text.includes('unchanged=true'));
+  await mcp.screenshotB64(.5,'/tmp/saved.png');
+  assert.deepEqual(captureState.fast.at(-1),['/tmp/saved.png',false]);
+  assert(captureState.fast.slice(0,-1).every(entry=>entry[1]===true));
+  checks.push('screenshot conditional transport, transient image history, JPEG preview and native failure cleanup');
   const createdScript = JSON.parse((await call('create_script', {name:'Patch fixture',language:'javascript',content:'const a=1;\nconst b=2;\nreturn a+b;'})).text);
   const patchId = createdScript.id;
   const receivedTimeouts = [];

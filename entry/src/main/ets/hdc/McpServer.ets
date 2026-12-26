@@ -19,6 +19,7 @@
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { image } from '@kit.ImageKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { common } from '@kit.AbilityKit';
 import { BackgroundGuard } from '../runtime/BackgroundGuard';
 import { ExecutionCapsule } from '../runtime/ExecutionCapsule';
@@ -168,9 +169,10 @@ const TOOLS: ToolDef[] = [
   // ---------------- UI / 输入 ----------------
   tool('UI', 'screenshot', '截取当前屏幕，返回 JPEG 图片（image 块）及分辨率。' + SCR + '；scale 可缩小（0.25~1）以省 token；' +
     'save_path 非空时同时把 PNG 保存到该设备路径。',
-    obj(numP('scale', '缩放比例 0.25~1，默认 1') + ',' + strP('save_path', '设备上的保存路径，如 /data/local/tmp/a.png，可空'))),
+    obj(numP('scale', '缩放比例 0.25~1，默认 1') + ',' + strP('save_path', '设备上的保存路径，如 /data/local/tmp/a.png，可空') + ',' +
+      strP('if_hash', '可选，上一响应的 image_hash。相同时仍重新采集，但省略 image 块；空串请求首次哈希。'))),
   tool('UI', 'screen_ocr', '使用设备端 CoreVision 识别当前屏幕文字，返回 JSON：text、lines（text/bbox/center_x/center_y）、' +
-    '实际 screen_width/height、roi、captured_at、truncated。bbox 为原屏幕像素，可用于后续 tap；先观察再操作。' +
+    '实际 screen_width/height、roi、captured_at（采集完成）、truncated、transfer_bytes 和各阶段耗时。bbox 为原屏幕像素，可用于后续 tap；先观察再操作。' +
     '不传 roi 识别全屏，传 roi 则先裁剪再识别；不依赖云端模型。系统不支持时明确报错。' +
     '只读识别不会点击；协作取消不会强制中止已开始的系统 OCR。',
     '{"type":"object","additionalProperties":false,"properties":{' +
@@ -186,7 +188,9 @@ const TOOLS: ToolDef[] = [
       intP('x', '搜索区域左上角 X，默认 0') + ',' + intP('y', '搜索区域左上角 Y，默认 0') + ',' +
       intP('width', '搜索区域宽度，默认至屏幕右边缘') + ',' + intP('height', '搜索区域高度，默认至屏幕底部'), '"template_base64"')),
   tool('UI', 'get_ui_tree', '获取当前界面控件树：每个节点的类型/文本/ID/坐标范围与中心坐标(c=)。可按文本过滤，用于精准定位后再 tap。',
-    obj(strP('filter', '只返回文本/ID/key/类型包含该子串的节点（不区分大小则）') + ',' + intP('max_nodes', '最多返回节点数，默认 200'))),
+    obj(strP('filter', '匹配文本、ID、key、类型，原始模式搜索全部属性') + ',' + intP('max_nodes', '最多返回节点数，默认 200') +
+      ',"mode":{"type":"string","enum":["default","extended","unfiltered"],"description":"extended 导出字体属性，unfiltered 含隐藏节点，仅供诊断，强制 JSON"}' +
+      ',' + boolP('raw', '返回原始 attributes JSON，含无文字节点。隐藏节点不可直接点击') + ',' + intP('offset', '原始 JSON 分页，使用上页 next_offset'))),
   tool('UI', 'tap', '点击屏幕坐标 (x, y)。先用 screenshot / get_ui_tree / tap_text 确定坐标。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
   tool('UI', 'long_press', '长按屏幕坐标 (x, y)。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
   tool('UI', 'double_tap', '双击屏幕坐标 (x, y)。', obj(intP('x', '') + ',' + intP('y', ''), XY)),
@@ -664,10 +668,16 @@ export class McpServer {
         if (name === 'run_script') { await this.authorizeSteps(scriptString(args, 'script'), principal); }
         const out: ToolOut = await this.callTool(name, args, (): boolean => stopFlag() || control.isCancelled(), control);
         out.runId = control.runId;
-        out.effectStatus = control.dispatchCount() > previousDispatches ? (out.isError ? 'unknown' : 'confirmed') : 'none';
+        // Each JS device call has already recorded its own outcome, including
+        // failed writes caught by JS. Do not upgrade a later read error to an unknown write.
+        out.effectStatus = control.dispatchCount() > previousDispatches ?
+          (name === 'run_javascript' ? control.effectStatus() : (out.isError ? 'unknown' : 'confirmed')) : 'none';
         control.recordEffect(out.effectStatus);
         await control.append('tool_result', name + ': ' + out.text.substring(0, 2000));
         return this.structured(out);
+      }
+      if (name === 'current_app' && this.runService.deviceBusy()) {
+        throw new Error('DEVICE_BUSY: 运行中无法独立查询前台应用，请用 get_run 或 read_run_events 查询进度');
       }
       const request: RunRequest = new RunRequest();
       request.principalId = principal; request.origin = principal === 'local' ? 'app' : 'mcp';
@@ -683,13 +693,17 @@ export class McpServer {
         const out: ToolOut = await this.dispatch(name, args, stopFlag, owned, principal);
         actual = out;
         const result: RunExecutionResult = new RunExecutionResult();
-        result.text = out.text; result.imageB64 = out.imageB64; result.isError = out.isError; result.code = out.code; result.effectStatus = out.effectStatus;
+        // Standalone screenshots are transient observations, not durable image archives.
+        result.text = out.text; result.imageB64 = name === 'screenshot' ? '' : out.imageB64;
+        result.isError = out.isError; result.code = out.code; result.effectStatus = out.effectStatus;
         return result;
       });
       if (operation !== undefined) { operation.runId = record.id; if (operation.cancelled) { await this.runService.cancel(record.id, principal); } }
       const finished: RunRecord = await this.runService.wait(record.id, principal);
       const out: ToolOut = actual === null ? new ToolOut() : actual;
-      out.text = finished.result.text; out.imageB64 = finished.result.imageB64; out.isError = finished.result.isError;
+      out.text = finished.result.text;
+      if (name !== 'screenshot' || actual === null) { out.imageB64 = finished.result.imageB64; }
+      out.isError = finished.result.isError;
       out.code = finished.result.code; out.runId = finished.id; out.effectStatus = finished.result.effectStatus;
       return this.structured(out);
     } catch (error) {
@@ -706,11 +720,18 @@ export class McpServer {
   }
 
   private validateRanges(name: string, args: JsonVal | null): void {
+    if (name === 'get_ui_tree' && (argNum(args, 'offset', 0) < 0 || argNum(args, 'max_nodes', 200) < 1 ||
+      (argNum(args, 'offset', 0) > 0 && !argBool(args, 'raw', false) && argStr(args, 'mode', '') !== 'unfiltered'))) {
+      throw new Error('INVALID_ARGUMENT: max_nodes 须为正数，offset 仅支持原始 JSON，且不能为负');
+    }
     const velocity: number = argNum(args, 'velocity', 600);
     if (velocity < 1 || velocity > 40000) { throw new Error('INVALID_ARGUMENT: velocity 必须为1–40000'); }
     if (name === 'wait' && argNum(args, 'ms', 500) > 10000) { throw new Error('INVALID_ARGUMENT: ms 不得超过10000'); }
     if (name === 'fling' && argNum(args, 'direction', 0) > 3) { throw new Error('INVALID_ARGUMENT: direction必须为0–3'); }
     if (name === 'screenshot' && (argNum(args, 'scale', 1) < 0.25 || argNum(args, 'scale', 1) > 1)) { throw new Error('INVALID_ARGUMENT: scale必须为0.25–1'); }
+    if (name === 'screenshot' && argStr(args, 'if_hash', '') && !/^[0-9a-f]{64}$/.test(argStr(args, 'if_hash', ''))) {
+      throw new Error('INVALID_ARGUMENT: if_hash必须为64位SHA256十六进制或空串');
+    }
     if (name === 'shell' && (argNum(args, 'timeout_ms', 60000) < 1000 || argNum(args, 'timeout_ms', 60000) > 300000)) { throw new Error('INVALID_ARGUMENT: timeout_ms必须为1000–300000'); }
     if (name === 'wait_for_text' && (argNum(args, 'timeout_ms', 10000) < 100 || argNum(args, 'timeout_ms', 10000) > 60000)) { throw new Error('INVALID_ARGUMENT: timeout_ms必须为100–60000'); }
     if (name === 'screen_timeout' && ['set', 'restore'].indexOf(argStr(args, 'action', '')) < 0) { throw new Error('INVALID_ARGUMENT: action必须为set或restore'); }
@@ -1511,7 +1532,7 @@ export class McpServer {
   }
 
   private async screenshotB64(scale: number, savePath: string): Promise<string> {
-    const shot: ScreenShot = await this.dev.screenShot(savePath);
+    const shot: ScreenShot = await this.dev.screenShot(savePath, !savePath);
     const pm: image.PixelMap | null = shot.pixelMap;
     if (pm === null) {
       throw new Error('截屏失败：无图像数据');
@@ -1519,16 +1540,43 @@ export class McpServer {
     this.screenW = shot.width;
     this.screenH = shot.height;
     const s: number = scale < 0.25 ? 0.25 : (scale > 1 ? 1 : scale);
-    if (s < 0.999) {
-      await pm.scale(s, s);
+    let packer: image.ImagePacker | null = null;
+    try {
+      if (s < 0.999) { await pm.scale(s, s); }
+      packer = image.createImagePacker();
+      const opt: image.PackingOption = { format: 'image/jpeg', quality: 85 };
+      const ab: ArrayBuffer = await packer.packing(pm, opt);
+      if (ab.byteLength > 8 * 1024 * 1024) { throw new Error('SCREENSHOT_TOO_LARGE'); }
+      return new util.Base64Helper().encodeToStringSync(new Uint8Array(ab));
+    } finally {
+      if (packer !== null) { try { await packer.release(); } catch (_) {} }
+      try { await pm.release(); } catch (_) {}
     }
-    const packer: image.ImagePacker = image.createImagePacker();
-    const opt: image.PackingOption = { format: 'image/jpeg', quality: 85 };
-    const ab: ArrayBuffer = await packer.packing(pm, opt);
-    packer.release();
-    pm.release();
-    const bytes: Uint8Array = new Uint8Array(ab);
-    return new util.Base64Helper().encodeToStringSync(bytes);
+  }
+
+  private rawTree(nodes: UiNode[], args: JsonVal | null, mode: string): string {
+    const rows: string[] = [];
+    const limit: number = Math.min(500, argNum(args, 'max_nodes', 200));
+    const filter: string = argStr(args, 'filter', '').toLowerCase();
+    let cursor: number = argNum(args, 'offset', 0);
+    let length: number = 0;
+    for (; cursor < nodes.length; cursor++) {
+      const node: UiNode = nodes[cursor];
+      const attrs: string = jsonValueText(node.attributes);
+      if (filter && !attrs.toLowerCase().includes(filter)) { continue; }
+      const row: string = '{"index":' + cursor + ',"window_index":' + node.windowIndex + ',"parent_index":' + node.parentIndex +
+        ',"depth":' + node.depth + ',"visible":' + node.visible + ',"attributes":' + attrs + '}';
+      if (row.length > 48000) {
+        if (rows.length) { break; }
+        throw new Error('TREE_NODE_TOO_LARGE: 节点 ' + cursor + ' 过大，请使用 offset 跳过该节点');
+      }
+      if (length + row.length > 48000 || rows.length >= limit) { break; }
+      rows.push(row);
+      length += row.length;
+    }
+    return '{"mode":' + jsonStr(mode) + ',"screen_width":' + this.screenW + ',"screen_height":' + this.screenH +
+      ',"total_nodes":' + nodes.length + ',"next_offset":' + (cursor < nodes.length ? String(cursor) : 'null') +
+      ',"nodes":[' + rows.join(',') + ']}';
   }
 
   private formatTree(nodes: UiNode[], filter: string, maxNodes: number): string {
@@ -1568,6 +1616,7 @@ export class McpServer {
     const nodes: UiNode[] = await this.dev.uiTree();
     const matches: UiNode[] = [];
     for (const n of nodes) {
+      if (n.visible === false) { continue; }
       const hit: boolean = exact ? n.text === text : n.text.indexOf(text) >= 0;
       if (hit) {
         matches.push(n);
@@ -1818,14 +1867,27 @@ export class McpServer {
         out.imageB64 = b64;
         out.text = '截屏 ' + this.screenW + '×' + this.screenH + ' JPEG ' + Math.round(b64.length * 0.75 / 1024) + 'KB ' +
           (Date.now() - t0) + 'ms' + (savePath.length > 0 ? ' 已保存 ' + savePath : '');
+        if (args !== null && args.get('if_hash') !== null) {
+          const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
+          await md.update({ data: new util.TextEncoder().encodeInto(b64) });
+          const digest: cryptoFramework.DataBlob = await md.digest();
+          const hash: string = Array.from(digest.data).map((value: number): string => value.toString(16).padStart(2, '0')).join('');
+          out.text += '\nimage_hash=' + hash;
+          if (hash === argStr(args, 'if_hash', '')) { out.imageB64 = ''; out.text += '\nunchanged=true'; }
+        }
         return out;
       }
       if (name === 'get_ui_tree') {
-        const nodes: UiNode[] = await this.dev.uiTree();
+        const mode: string = argStr(args, 'mode', 'default');
+        const nodes: UiNode[] = await this.dev.uiTree(mode);
         const sz: number[] = screenSize();
         if (sz[0] > 0) {
           this.screenW = sz[0];
           this.screenH = sz[1];
+        }
+        if (mode === 'unfiltered' || argBool(args, 'raw', false)) {
+          out.text = this.rawTree(nodes, args, mode);
+          return out;
         }
         out.text = clip(this.formatTree(nodes, argStr(args, 'filter', ''),
           Math.round(argNum(args, 'max_nodes', 200))), MAX_OUT);

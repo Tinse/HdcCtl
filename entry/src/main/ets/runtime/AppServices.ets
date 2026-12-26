@@ -49,6 +49,9 @@ export class AppServices {
     this.scripts = ScriptRepository.forContext(context);
     this.mcp = new McpServer(this.device, context);
     this.client.setHostName('HdcCtl');
+    this.device.onTransfer = (file: string, received: number, total: number): void => {
+      BackgroundGuard.getInstance().reportTransfer(file, received, total);
+    };
     this.device.beforeUiAction = async (): Promise<void> => {
       if (this.active !== null && this.active.request.origin === 'schedule' && await screenLock.isScreenLocked()) {
         throw new Error('屏幕已锁定，计划执行已停止');
@@ -192,7 +195,10 @@ export class AppServices {
       const out: ToolOut = await this.mcp.callToolPublic('run_script', args, (): boolean => control.isCancelled(), control);
       result.text = out.text; result.isError = out.isError; result.imageB64 = out.imageB64;
     } else { throw new Error('SCRIPT_LANGUAGE_REQUIRED: 请先确认旧脚本的语言并保存'); }
-    result.effectStatus = control.didDispatch() ? (result.isError ? 'unknown' : 'confirmed') : 'none';
+    // A later failed read does not invalidate an already acknowledged tap.
+    // The dispatcher records unknown writes even if the script catches them.
+    result.effectStatus = control.effectStatus();
+    if (result.effectStatus === 'none' && control.didDispatch()) { result.effectStatus = 'unknown'; }
     return result;
   }
 

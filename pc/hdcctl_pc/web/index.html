@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HdcCtl · 手机协作台</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header><a class="brand" href="/">H<span>↗</span></a><div><strong>HdcCtl</strong><small>手机协作台 / PC 控制中心</small></div>
+<div class="header-status"><span id="connection" class="badge">等待观察</span><span id="model" class="badge">外部 Agent</span></div>
+<button id="stop" class="danger">■ 停止全部</button></header>
+<div id="notice" role="status" aria-live="polite">连接控制台中…</div>
+<main>
+<aside class="sidebar"><div class="section-title"><h2>会话</h2><button id="new" class="icon" title="新建会话" aria-label="新建会话">＋</button></div>
+<label class="archive-label"><input id="showArchive" type="checkbox">查看归档</label><nav id="sessions" aria-label="会话列表"></nav>
+<div class="sidebar-foot"><strong>操作留在手机，决策在 PC</strong><p>随时接管。停止会阻止新动作，并请求手机结束当前任务。</p><kbd>Ctrl + Alt + F10</kbd><small>Windows 全局停止 · 控制台双击 Esc</small></div></aside>
+<section class="workspace">
+<div class="section-title"><div><p class="eyebrow">DEVICE VIEW</p><h1>观察与操作</h1></div><label class="toggle"><input id="live" type="checkbox">连续预览</label></div>
+<div class="phone-wrap"><div class="phone-stage" id="stage"><img id="screen" alt="手机当前画面" hidden><div id="empty"><span>↗</span><h3>从一张新画面开始</h3><p>刷新以连接手机，或开启连续预览。</p></div><div id="marks"></div><span id="manualBadge" hidden>手动接管中 · 点击画面操作</span></div></div>
+<div class="frame-meta"><span id="frameInfo">尚未采集画面</span><button id="refresh">↻ 刷新画面</button></div>
+<div class="controls"><button id="pause">Ⅱ 暂停</button><button id="resume">▷ 继续</button><button id="takeover">✋ 接管</button><button id="back">返回</button><button id="home">主页</button><button id="swipe">向上滑动</button></div>
+<details class="panel"><summary>运行记录 <span id="taskCount">0</span></summary><div id="tasks"></div><button id="syncTask">同步所选运行</button><button id="cancelTask">取消所选运行</button><pre id="events"></pre></details>
+<details class="panel"><summary>手机脚本库与编辑器</summary><p>保存不会执行。运行使用当前编辑内容；加载后修改名称并保存即可重命名。</p>
+<button id="refreshScripts">刷新脚本库</button><label><input id="showTrash" type="checkbox">显示回收站</label><div id="scripts"></div>
+<div class="script-fields"><input id="scriptName" placeholder="脚本名称" aria-label="脚本名称" maxlength="40"><select id="scriptLanguage" aria-label="脚本语言"><option value="javascript">JavaScript</option><option value="steps-v1">步骤脚本</option></select></div>
+<small id="scriptVersion">未保存的草稿</small><textarea id="script" spellcheck="false" aria-label="脚本源码">console.log((await deviceCall('current_app', {})).text);</textarea>
+<textarea id="scriptParameters" spellcheck="false" aria-label="脚本参数 JSON">{}</textarea>
+<div class="controls"><button id="newScript">新建</button><button id="checkScript">检查语法</button><button id="saveScript">保存</button><button id="trashScript">移入回收站</button><button id="runScript">运行编辑内容</button><button id="runSaved">运行保存版本</button></div></details>
+</section>
+<section class="conversation"><div class="section-title"><div><p class="eyebrow">WORK TOGETHER</p><h2 id="title">新建一个协作会话</h2></div><button id="more" title="重命名" aria-label="重命名会话">✎</button></div>
+<div class="conversation-toolbar"><span id="sessionState" class="badge">未开始</span><button id="archive">归档</button><button id="deleteSession" hidden>删除</button><button id="export">导出</button></div>
+<div id="messages" role="log" aria-live="polite"><div class="welcome"><h3>告诉 Agent 你想完成什么</h3><p>例如“打开设置，找到深色模式”。可在执行中补充指令，也可暂停后手动操作。</p></div></div>
+<div class="composer"><label for="input">目标或补充指令</label><textarea id="input" placeholder="输入目标，或在执行中改变方向…" rows="3"></textarea>
+<div class="composer-options"><button id="voice" title="浏览器语音输入">🎙 语音</button><label><input id="speak" type="checkbox">朗读回复</label><span id="voiceState"></span></div>
+<div class="composer-actions"><button id="send">发送指令</button><button id="startAgent" class="primary">启动 Agent ↗</button></div>
+<small id="detail">完整指令会保存在本机会话中。模型仅在启动 Agent 后调用。</small></div></section>
+</main><script src="/app.js"></script></body></html>

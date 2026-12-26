@@ -39,7 +39,17 @@ export class ScreenOcrResult {
   roi: OcrRect = new OcrRect();
   decoded_width: number = 0;
   decoded_height: number = 0;
+  started_at: number = 0;
   captured_at: number = 0;
+  decoded_at: number = 0;
+  completed_at: number = 0;
+  capture_ms: number = 0;
+  transfer_ms: number = 0;
+  transfer_bytes: number = 0;
+  capture_format: string = '';
+  decode_ms: number = 0;
+  prepare_ms: number = 0;
+  recognition_ms: number = 0;
   duration_ms: number = 0;
   truncated: boolean = false;
   coordinate_space: string = 'screen_pixels';
@@ -50,7 +60,8 @@ class OcrOperation {
   abandoned: boolean = false;
   result: ScreenOcrResult | null = null;
   error: Error | null = null;
-  deadline: number = Date.now() + 120000;
+  phase: string = '截图和传输';
+  deadline: number = Date.now() + 65000;
 }
 
 function integer(args: JsonVal, key: string, minimum: number, maximum: number, fallback?: number): number {
@@ -119,7 +130,7 @@ export class ScreenOcr {
       }
       if (Date.now() >= operation.deadline) {
         operation.abandoned = true;
-        throw new Error('屏幕 OCR 超时；系统识别仍可能在收尾，请稍后重试。');
+        throw new Error('屏幕 OCR 超时（' + operation.phase + '）；系统操作仍可能在收尾，请稍后重试。');
       }
       await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 100); });
     }
@@ -136,7 +147,8 @@ export class ScreenOcr {
     const cancelled: () => boolean = (): boolean => operation.abandoned || isCancelled();
     try {
       this.checkCancelled(cancelled);
-      const shot: ScreenShot = await device.screenShot();
+      const shot: ScreenShot = await device.screenShot('', true);
+      operation.phase = '图像预处理';
       pixelMap = shot.pixelMap;
       this.checkCancelled(cancelled);
       if (pixelMap === null) { throw new Error('截屏失败：没有可识别的图像。'); }
@@ -168,7 +180,9 @@ export class ScreenOcr {
       this.checkCancelled(cancelled);
       const decoded: image.ImageInfo = await pixelMap.getImageInfo();
       if (decoded.size.width < 1 || decoded.size.height < 1) { throw new Error('OCR 缩放图像尺寸无效。'); }
-      operation.deadline = Date.now() + 20000;
+      const recognizeAt: number = Date.now();
+      operation.phase = 'CoreVision 识别';
+      operation.deadline = recognizeAt + 20000;
       const vision: textRecognition.VisionInfo = { pixelMap: pixelMap };
       const config: textRecognition.TextRecognitionConfiguration = { isDirectionDetectionSupported: false };
       let recognized: textRecognition.TextRecognitionResult;
@@ -181,8 +195,18 @@ export class ScreenOcr {
       this.checkCancelled(cancelled);
       const result: ScreenOcrResult = this.mapResult(recognized, region, width, height,
         decoded.size.width, decoded.size.height, options.maxLines);
+      result.started_at = started;
       result.captured_at = shot.takenAt;
-      result.duration_ms = Date.now() - started;
+      result.decoded_at = shot.decodedAt;
+      result.completed_at = Date.now();
+      result.capture_ms = shot.takenAt - started;
+      result.transfer_ms = shot.transferredAt - shot.takenAt;
+      result.transfer_bytes = shot.rawBytes;
+      result.capture_format = shot.format;
+      result.decode_ms = shot.decodedAt - shot.transferredAt;
+      result.prepare_ms = recognizeAt - shot.decodedAt;
+      result.recognition_ms = result.completed_at - recognizeAt;
+      result.duration_ms = result.completed_at - started;
       return result;
     } finally {
       // A cancelled caller may already have returned. Native OCR must finish
