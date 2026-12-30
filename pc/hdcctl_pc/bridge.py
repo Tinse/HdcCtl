@@ -153,15 +153,20 @@ class Bridge:
     def cancel(self, task_id):
         # Persist promptly even when a sync request is waiting on the phone.
         self.store.patch(task_id, cancel_requested=1)
+        task = self.store.get(task_id)
+        run_id = task['run_id']
+        if not run_id:
+            return self.view(task)  # Sync reconciles an unacknowledged submission.
+
+        # The worker only delivers the request. Do not reopen the database
+        # after the caller has returned and may be closing the bridge.
         def deliver():
             try:
-                task = self.store.get(task_id)
-                if task['run_id']:
-                    self.invoke('cancel_run', {'run_id': task['run_id']})
+                self.invoke('cancel_run', {'run_id': run_id})
             except (RemoteError, ValueError, OSError):
                 pass  # Persisted intent is retried by monitor/sync.
         threading.Thread(target=deliver, daemon=True, name='phone-cancel').start()
-        return self.view(self.store.get(task_id))
+        return self.view(task)
 
     def monitor(self):
         schedule = {}
