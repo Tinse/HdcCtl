@@ -8,6 +8,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require(process.argv[2] || 'D:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
+const registry = { exports: {} };
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/hdc/McpRegistry.ets'), 'utf8'),
+  { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText, registry);
 const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/hdc/McpServer.ets'), 'utf8');
 const result = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
@@ -41,6 +44,7 @@ function setup(options = {}) {
     s.sockets.push(server); return server;
   } };
   const modules = {
+    './McpRegistry': registry.exports,
     '../runtime/RunService': { RunService: { get: () => ({}) } },
     './McpAccess': { McpAccess: class {} },
     '@kit.NetworkKit': { socket },
@@ -123,6 +127,33 @@ test('capsule release failure still releases background owner and permits restar
   const s = setup(); await s.server.start(8899); s.config.capsuleReleaseError = true;
   await assert.rejects(s.server.stop(), /capsule failed/); s.clean();
   s.config.capsuleReleaseError = false; await s.server.start(8899);
+  await s.server.stop(); s.clean();
+});
+
+test('fragmented UTF-8 bodies reuse one parsed header and preserve pipelined requests', async () => {
+  const s = setup(); await s.server.start(8899);
+  const conn = { handlers: {}, on(name, cb) { this.handlers[name] = cb; }, async close() {} };
+  s.sockets[0].events.connect(conn);
+  const seen = [], buffers = new Set();
+  const parse = s.server.parseHeader.bind(s.server);
+  let parsed = 0;
+  s.server.parseHeader = bytes => { parsed++; return parse(bytes); };
+  s.server.handle = async request => { seen.push(request.body); return ''; };
+  s.server.send = async () => {};
+  const feed = bytes => {
+    conn.handlers.message({ message: Uint8Array.from(bytes).buffer });
+    buffers.add(s.server.conns[0].buf.buffer);
+  };
+  const body = '中文'.repeat(50000);
+  const header = Buffer.from('POST /mcp HTTP/1.1\r\nX-Test: 汉字\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\n\r\n');
+  for (const byte of header) feed([byte]);
+  const bytes = Buffer.from(body);
+  for (let i = 0; i < bytes.length - 1; i += 1000) feed(bytes.subarray(i, Math.min(i + 1000, bytes.length - 1)));
+  assert.equal(parsed, 1); assert.equal(seen.length, 0);
+  feed(Buffer.concat([bytes.subarray(-1), Buffer.from('POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}')]));
+  await until(() => seen.length === 2);
+  assert.deepEqual(seen, [body, '{}']); assert.equal(parsed, 2);
+  assert.ok(buffers.size < 12); assert.ok(s.server.conns[0].buf.length <= 65536);
   await s.server.stop(); s.clean();
 });
 

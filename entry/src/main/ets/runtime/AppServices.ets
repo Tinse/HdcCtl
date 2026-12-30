@@ -120,9 +120,20 @@ export class AppServices {
     };
     const prefs: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'hdcctl' });
     const saved: preferences.ValueType = prefs.getSync('mcpCode', '');
-    const token: string = typeof saved === 'string' && saved.length === 6 ? saved : String(Math.floor(100000 + Math.random() * 900000));
-    this.mcp.setToken(token);
-    if (saved !== token) { prefs.putSync('mcpCode', token); await prefs.flush(); }
+    if (typeof saved === 'string' && /^[1-9]\d{5}$/.test(saved)) {
+      this.mcp.setToken(saved);
+      return;
+    }
+    try {
+      const token: string = await this.mcp.newPairingCode();
+      prefs.putSync('mcpCode', token);
+      await prefs.flush();
+      this.mcp.setToken(token);
+    } catch (error) {
+      // Never fall back to a predictable code. Local scripts and chat can
+      // still start if the platform random source or preference write fails.
+      this.mcp.setToken('');
+    }
   }
 
   private async acquire(request: RunRequest, control: RunControl): Promise<string> {

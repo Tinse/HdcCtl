@@ -1,4 +1,4 @@
-import { JsonParser, JsonVal, JT_OBJ, JT_ARR, JT_STR, JT_NUM, JT_BOOL, JT_NULL } from '../hdc/Json';
+import { JsonParser, JsonVal, JT_OBJ, JT_ARR, JT_STR, JT_NUM, JT_BOOL, jsonValueText } from '../hdc/Json';
 
 export function parseScriptJson(text: string): JsonVal {
   JSON.parse(text);
@@ -17,16 +17,7 @@ function checkJsonValue(value: JsonVal, depth: number): void {
 }
 
 export function scriptJson(value: JsonVal): string {
-  if (value.type === JT_STR) { return JSON.stringify(value.str); }
-  if (value.type === JT_NUM) { return JSON.stringify(value.num); }
-  if (value.type === JT_BOOL) { return value.bool ? 'true' : 'false'; }
-  if (value.type === JT_ARR) { return '[' + value.arr.map((v: JsonVal): string => scriptJson(v)).join(',') + ']'; }
-  if (value.type === JT_OBJ) {
-    const parts: string[] = [];
-    value.obj.forEach((v: JsonVal, key: string) => { parts.push(JSON.stringify(key) + ':' + scriptJson(v)); });
-    return '{' + parts.join(',') + '}';
-  }
-  return 'null';
+  return jsonValueText(value);
 }
 
 /** Bounded, explicit JSON Schema subset. Unsupported keywords fail rather than being silently ignored. */

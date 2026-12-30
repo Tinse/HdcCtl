@@ -7,20 +7,12 @@ import threading
 import time
 import uuid
 
-from .bridge import TERMINAL
 from .store import canonical
 from .transport import RemoteError, data
 
 ACTIONS = {'tap', 'swipe', 'press_key', 'input_text', 'launch_app'}
 MAX_IMAGE_CHARS = 12 * 1024 * 1024
 MAX_FRAME_BYTES = 24 * 1024 * 1024
-READS = {'screenshot', 'screen_ocr', 'current_app', 'observe', 'device_info', 'check_javascript',
-         'validate_script', 'wait', 'cancel_run', 'app_info', 'file_stat', 'clipboard_get'}
-LIBRARY_EDITS = {'create_script', 'update_script', 'trash_script', 'restore_script', 'delete_script'}
-
-
-def read_only(name):
-    return name in READS or name.startswith(('get_', 'list_', 'read_'))
 
 
 class Interactive:
@@ -33,10 +25,6 @@ class Interactive:
         self.annotations = []
         self.status = 'idle'
         self.error = ''
-        self.agent = None
-
-    def active_tasks(self):
-        return self.b.store.unfinished()
 
     def preview(self, since_hash=''):
         # Browser observers can share an Agent capture, but never refresh its
@@ -61,7 +49,7 @@ class Interactive:
             return frame['image']
 
     def observe(self, include_tree=True, include_ocr=False, since_hash=''):
-        if self.active_tasks():
+        if self.b.store.busy():
             raise ValueError('DEVICE_BUSY: phone script owns the device; wait for completion')
         if not self.capture_lock.acquire(blocking=False):
             raise ValueError('CAPTURE_BUSY')
@@ -101,9 +89,14 @@ class Interactive:
             bundle = observation.get('bundle', '')
             if not re.search(r'^bundle=' + re.escape(bundle) + r'\s', foreground + '\n', re.M):
                 raise ValueError('APP_CHANGED_DURING_CAPTURE')
-            hasher = hashlib.sha256((bundle + ':' + str(width) + ':' + str(height)).encode())
-            hasher.update(image['data'].encode('ascii'))
-            digest = hasher.hexdigest()
+            if (prior and image is prior['image'] and bundle == prior['bundle']
+                    and width == prior['width'] and height == prior['height']):
+                # The conditional response reused the exact prior image object.
+                digest = prior['hash']
+            else:
+                hasher = hashlib.sha256((bundle + ':' + str(width) + ':' + str(height)).encode())
+                hasher.update(image['data'].encode('ascii'))
+                digest = hasher.hexdigest()
             frame = {'id': str(uuid.uuid4()), 'hash': digest, 'started_at': started, 'received_at': time.time(),
                      'duration_ms': round((time.time() - started) * 1000), 'width': width, 'height': height,
                      'bundle': bundle, 'app_known': bool(bundle), 'tree': observation if include_tree else None, 'ocr': ocr,
@@ -127,7 +120,7 @@ class Interactive:
         return self.b.store.new_session(self.b.redact(title))
 
     def check(self, session_id, epoch):
-        session = self.b.store.session(session_id)
+        session = self.b.store.session(session_id, limit=0)
         if session['epoch'] != epoch or session['state'] != 'running' or self.b.store.blocked():
             raise ValueError('STALE_GENERATION_OR_PAUSED')
         return session
@@ -135,51 +128,39 @@ class Interactive:
     def control(self, session_id, action):
         if action not in ('pause', 'stop', 'takeover', 'resume'):
             raise ValueError('Invalid session control')
-        session = self.b.store.session(session_id)
-        if action == 'resume':
-            if session['archived']:
-                raise ValueError('Restore the archived session first')
-            if self.active_tasks():
-                raise ValueError('WAIT_FOR_PHONE_STOP: synchronize pending tasks first')
-            session = self.b.store.control_session(session_id, 'running')
-        else:
-            state = {'pause': 'paused', 'stop': 'stopped', 'takeover': 'manual'}[action]
-            session = self.b.store.control_session(session_id, state)
-            for task in self.active_tasks():
-                self.b.cancel(task['id'])
+        state = {'resume': 'running', 'pause': 'paused', 'stop': 'stopped', 'takeover': 'manual'}[action]
+        session = self.b.store.control_session(session_id, state)
+        if action != 'resume':
+            self._cancel_active()
         return session
+
+    def _cancel_active(self):
+        for task_id in self.b.store.unfinished_ids():
+            self.b.cancel(task_id)
 
     def stop_all(self):
         self.b.store.stop_sessions()
-        for task in self.active_tasks():
-            self.b.cancel(task['id'])
-        return {'dispatch_blocked': True, 'pending_tasks': [t['id'] for t in self.active_tasks()]}
+        self._cancel_active()
+        return {'dispatch_blocked': True, 'pending_tasks': self.b.store.unfinished_ids()}
 
     def message(self, session_id, text):
         if not isinstance(text, str) or not text.strip() or len(text) > 8000:
             raise ValueError('Message must be 1–8000 characters')
-        session = self.b.store.session(session_id)
-        if session['archived']:
-            raise ValueError('Restore the archived session first')
         # Invalidate in-flight model output before scheduling the next turn.
         session = self.b.store.steer(session_id, self.b.redact(text))
-        for task in self.active_tasks():
-            if task['id'] == session['task_id']:
-                self.b.cancel(task['id'])
+        if session['task_id'] and session['task_id'] in self.b.store.unfinished_ids():
+            self.b.cancel(session['task_id'])
         return session
 
     def action(self, session_id, epoch, observation_id, action_id, action, arguments, manual=False):
         if action not in ACTIONS or not isinstance(action_id, str) or not 1 <= len(action_id) <= 160:
             raise ValueError('Invalid action or action_id')
         fingerprint = canonical([session_id, epoch, observation_id, action, arguments])
-        with self.b.store.connect() as db:
-            prior = db.execute('SELECT * FROM pc_actions WHERE scope=? AND action_id=?', (self.b.store.scope, action_id)).fetchone()
-            if prior:
-                if prior['fingerprint'] != fingerprint:
-                    raise ValueError('ACTION_ID_CONFLICT')
-                return self.b.view(self.b.store.get(prior['task_id']))
+        prior = self.b.store.prior_action(action_id, fingerprint)
+        if prior:
+            return self.b.view(self.b.store.get(prior))
         if manual:
-            session = self.b.store.session(session_id)
+            session = self.b.store.session(session_id, limit=0)
             if session['epoch'] != epoch or session['state'] != 'manual':
                 raise ValueError('Take control before manual input')
         else:
@@ -196,30 +177,12 @@ class Interactive:
         source = 'const f=(await deviceCall("current_app",{})).text;\n' + \
                  'if (!f.startsWith(' + json.dumps('bundle=' + frame['bundle'] + '\n') + ')) throw Error("APP_CHANGED");\n' + \
                  'console.log((await deviceCall(' + json.dumps(action) + ',' + json.dumps(args, ensure_ascii=False) + ')).text);'
-        # The task record, action key, session generation check and association
-        # commit together, before any phone request can be sent.
-        task_id, now = str(uuid.uuid4()), time.time()
         execution = {'language': 'javascript', 'source': source, 'timeout_ms': 30000}
-        if self.b.phone.token in source or self.b.phone.token in action_id:
+        if self.b.phone.token in source or self.b.phone.token in action_id or self.b.phone.token in fingerprint:
             raise ValueError('Remove the device credential from action parameters')
-        with self.b.store.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            prior = db.execute('SELECT * FROM pc_actions WHERE scope=? AND action_id=?', (self.b.store.scope, action_id)).fetchone()
-            if prior:
-                if prior['fingerprint'] != fingerprint:
-                    raise ValueError('ACTION_ID_CONFLICT')
-                return self.b.view(self.b.store.get(prior['task_id']))
-            row = db.execute('SELECT epoch,state FROM pc_sessions WHERE id=? AND scope=?', (session_id, self.b.store.scope)).fetchone()
-            blocked = db.execute('SELECT blocked FROM pc_control WHERE scope=?', (self.b.store.scope,)).fetchone()
-            wanted = 'manual' if manual else 'running'
-            if not row or row['epoch'] != epoch or row['state'] != wanted or (not manual and blocked and blocked[0]):
-                raise ValueError('STALE_GENERATION_OR_PAUSED')
-            if db.execute("SELECT id FROM tasks WHERE scope=? AND state NOT IN ('succeeded','failed','cancelled','timed_out','interrupted','needs_attention')", (self.b.store.scope,)).fetchone():
-                raise ValueError('DEVICE_BUSY')
-            db.execute('INSERT INTO pc_actions VALUES(?,?,?,?)', (self.b.store.scope, action_id, fingerprint, task_id))
-            db.execute('INSERT INTO tasks(id,scope,request_key,goal,original,state,connection,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
-                       (task_id, self.b.store.scope, 'action-' + action_id, action, canonical(execution), 'preparing', 'unknown', now, now))
-            db.execute('UPDATE pc_sessions SET task_id=?,detail=?,updated=? WHERE id=?', (task_id, action, now, session_id))
+        task_id, created = self.b.store.reserve_action(session_id, epoch, action_id, fingerprint, action, execution, manual)
+        if not created:
+            return self.b.view(self.b.store.get(task_id))
         self.annotations = [{'kind': 'point', 'x': arguments.get('x', .5), 'y': arguments.get('y', .5), 'text': action,
                              'observation_id': observation_id, 'hash': frame['hash'], 'expires_at': time.time() + 4}]
         return self.b.sync(task_id, allow_blocked=manual)

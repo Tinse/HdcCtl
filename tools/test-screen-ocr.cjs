@@ -17,6 +17,8 @@ function compile(file) {
   assert.equal(result.diagnostics.length, 0, file); return result.outputText;
 }
 const json = { exports: {} }; vm.runInNewContext(compile('Json.ets'), json);
+const registry = { exports: {} };
+vm.runInNewContext(compile('McpRegistry.ets'), registry);
 const ocrCode = compile('ScreenOcr.ets'); const mcpCode = compile('McpServer.ets');
 function gate() { let resolve; const promise = new Promise(done => { resolve = done; }); return { resolve, promise }; }
 async function until(test) {
@@ -66,7 +68,7 @@ function setup(config = {}) {
   const service = sandbox.exports.ScreenOcr.getInstance();
   const parse = value => value === null ? null : new json.exports.JsonParser().parse(JSON.stringify(value));
   const options = value => sandbox.exports.screenOcrOptions(parse(value));
-  const mcpSandbox = { exports: {}, require: name => name === './ScreenOcr' ? sandbox.exports :
+  const mcpSandbox = { exports: {}, require: name => name === './McpRegistry' ? registry.exports : name === './ScreenOcr' ? sandbox.exports :
     name === './Json' ? json.exports : name === './HdcClient' ? { errText: error => error.message } :
       name === '../runtime/RunService' ? {RunService:{get:()=>({})}} :
       name === './McpAccess' ? {McpAccess:class {}} :

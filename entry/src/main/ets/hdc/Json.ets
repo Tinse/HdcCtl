@@ -27,9 +27,6 @@ export class JsonVal {
     return v !== null && v.type === JT_STR ? v.str : '';
   }
 
-  isObj(): boolean {
-    return this.type === JT_OBJ;
-  }
 }
 
 export class JsonParser {
@@ -239,4 +236,17 @@ export function parseBounds(b: string, out: number[]): boolean {
   out[2] = parseInt(m[3]);
   out[3] = parseInt(m[4]);
   return true;
+}
+
+export function jsonValueText(value: JsonVal): string {
+  if (value.type === JT_OBJ) {
+    const parts: string[] = [];
+    for (const entry of value.obj.entries()) { parts.push(JSON.stringify(entry[0]) + ':' + jsonValueText(entry[1])); }
+    return '{' + parts.join(',') + '}';
+  }
+  if (value.type === JT_ARR) { return '[' + value.arr.map((item: JsonVal): string => jsonValueText(item)).join(',') + ']'; }
+  if (value.type === JT_STR) { return JSON.stringify(value.str); }
+  if (value.type === JT_NUM) { return JSON.stringify(value.num); }
+  if (value.type === JT_BOOL) { return value.bool ? 'true' : 'false'; }
+  return 'null';
 }

@@ -8,6 +8,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from . import __version__
+
 VERSION = '2025-06-18'
 MAX_BYTES = 16 * 1024 * 1024
 
@@ -21,14 +23,57 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def validate_endpoint(endpoint, *, model=False):
+    if not isinstance(endpoint, str) or any(ch.isspace() or ord(ch) < 32 for ch in endpoint) or '\\' in endpoint:
+        raise ValueError('Invalid endpoint URL')
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        raise ValueError('Invalid endpoint URL') from None
+    if (parsed.scheme not in ('http', 'https') or not host or port == 0 or parsed.username is not None
+            or parsed.password is not None or parsed.fragment or (parsed.query and not model)):
+        raise ValueError('Invalid endpoint or embedded credentials')
+    local = host in ('127.0.0.1', 'localhost', '::1')
+    if model and parsed.scheme != 'https' and not local:
+        raise ValueError('Model endpoint must use HTTPS or loopback HTTP')
+    return local
+
+
+def validate_token(token):
+    if not isinstance(token, str) or not token or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token):
+        raise ValueError('A valid authorization token is required')
+
+
+def bounded_chunks(response, deadline, limit, kind):
+    # read1 yields available data even when an HTTP peer keeps a stream open.
+    size = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise RemoteError(kind + '_RESPONSE_DEADLINE')
+        chunk = response.read1(64 * 1024)
+        if time.monotonic() >= deadline:
+            raise RemoteError(kind + '_RESPONSE_DEADLINE')
+        if not chunk:
+            return
+        size += len(chunk)
+        if size > limit:
+            raise RemoteError(kind + '_RESPONSE_TOO_LARGE')
+        yield chunk
+
+
 def data(result):
+    if not isinstance(result, dict) or not isinstance(result.get('content', []), list):
+        raise RemoteError('PHONE_INVALID_TOOL_RESULT')
+    if any(not isinstance(c, dict) or not isinstance(c.get('text', ''), str) for c in result.get('content', [])):
+        raise RemoteError('PHONE_INVALID_TOOL_RESULT')
     if result.get('isError'):
         text = ' '.join(c.get('text', '') for c in result.get('content', []))
         raise RemoteError(text[:2000])
     structured = result.get('structuredContent', {})
-    if structured.get('data') is not None:
+    if isinstance(structured, dict) and structured.get('data') is not None:
         return structured['data']
-    texts = [c['text'] for c in result.get('content', []) if c.get('type') == 'text']
+    texts = [c.get('text', '') for c in result.get('content', []) if c.get('type') == 'text']
     text = '\n'.join(texts)
     try:
         return json.loads(text)
@@ -38,11 +83,8 @@ def data(result):
 
 class Phone:
     def __init__(self, endpoint, token, timeout=12):
-        parsed = urllib.parse.urlsplit(endpoint)
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError('Endpoint must be an http(s) URL without credentials, query or fragment')
-        if not token or '\n' in token or '\r' in token:
-            raise ValueError('HDCCTL_TOKEN is required')
+        validate_endpoint(endpoint)
+        validate_token(token)
         self.endpoint, self.token, self.timeout = endpoint, token, timeout
         self.session = None
         self.ready = False
@@ -75,7 +117,9 @@ class Phone:
                 if not isinstance(result, dict) or result.get('id') != request_id:
                     raise RemoteError('PHONE_RESPONSE_ID_MISMATCH')
                 if 'error' in result:
-                    raise RemoteError('PHONE_RPC_ERROR: ' + str(result['error'].get('message', ''))[:2000])
+                    error = result['error']
+                    detail = error.get('message', '') if isinstance(error, dict) else 'Malformed error'
+                    raise RemoteError('PHONE_RPC_ERROR: ' + str(detail)[:2000])
                 if 'result' not in result:
                     raise RemoteError('PHONE_INVALID_RESPONSE')
                 return result['result']
@@ -83,26 +127,12 @@ class Phone:
             if error.code == 404:
                 self.ready, self.session = False, None
             raise RemoteError('PHONE_HTTP_' + str(error.code)) from None
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
+        except (OSError, ValueError, RecursionError, http.client.HTTPException) as error:
             # Do not expose URLs, headers, token or server response bodies.
             raise RemoteError('PHONE_UNAVAILABLE: ' + type(error).__name__) from None
 
     def _chunks(self, response, deadline):
-        size = 0
-        while True:
-            if time.monotonic() >= deadline:
-                raise RemoteError('PHONE_RESPONSE_DEADLINE')
-            # read1 returns available data. read(n)/readline can wait forever
-            # when a peer drips bytes faster than the socket's idle timeout.
-            chunk = response.read1(64 * 1024)
-            if time.monotonic() >= deadline:
-                raise RemoteError('PHONE_RESPONSE_DEADLINE')
-            if not chunk:
-                return
-            size += len(chunk)
-            if size > MAX_BYTES:
-                raise RemoteError('PHONE_RESPONSE_TOO_LARGE')
-            yield chunk
+        return bounded_chunks(response, deadline, MAX_BYTES, 'PHONE')
 
     def _sse(self, response, request_id, deadline=None):
         event, pending = [], []
@@ -123,7 +153,7 @@ class Phone:
         if line.strip() == b'':
             if event:
                 message = json.loads(b'\n'.join(event))
-                if message.get('id') == request_id:
+                if isinstance(message, dict) and message.get('id') == request_id:
                     return message
                 event.clear()
         elif line.startswith(b'data:'):
@@ -134,8 +164,8 @@ class Phone:
             if self.ready:
                 return
             result = self.request('initialize', {'protocolVersion': VERSION, 'capabilities': {},
-                'clientInfo': {'name': 'hdcctl-pc', 'version': '0.1.0'}})
-            if result.get('protocolVersion') != VERSION:
+                'clientInfo': {'name': 'hdcctl-pc', 'version': __version__}})
+            if not isinstance(result, dict) or result.get('protocolVersion') != VERSION:
                 raise RemoteError('PHONE_PROTOCOL_UNSUPPORTED')
             self.request('notifications/initialized', notification=True)
             self.ready = True
@@ -145,11 +175,15 @@ class Phone:
         result, cursor, seen = [], None, set()
         for _ in range(100):
             page = self.request('tools/list', {'cursor': cursor} if cursor else {})
+            if not isinstance(page, dict) or not isinstance(page.get('tools'), list):
+                raise RemoteError('PHONE_INVALID_TOOL_LIST')
+            if any(not isinstance(t, dict) or not isinstance(t.get('name'), str) or not t['name'] for t in page['tools']):
+                raise RemoteError('PHONE_INVALID_TOOL_LIST')
             result.extend(page['tools'])
             cursor = page.get('nextCursor')
             if not cursor:
                 return result
-            if cursor in seen:
+            if not isinstance(cursor, str) or cursor in seen:
                 break
             seen.add(cursor)
         raise RemoteError('PHONE_TOOL_PAGINATION_INVALID')

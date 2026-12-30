@@ -220,7 +220,7 @@ class ScheduleToolsAdapter {
     return {async packing(){if(captureState.fail==='packing')throw Error('packing failed');return new Uint8Array(128*1024).buffer;},
       async release(){captureState.packersReleased++;}};
   }}};
-  const { McpServer } = load('hdc/McpServer', { '@kit.NetworkKit': {}, '@kit.ArkTS': kit, '@kit.ImageKit': imageKit, '@kit.AbilityKit': {}, '@kit.CryptoArchitectureKit': cryptokit,
+  const { McpServer } = load('hdc/McpServer', { './McpRegistry': load('hdc/McpRegistry', {}), '@kit.NetworkKit': {}, '@kit.ArkTS': kit, '@kit.ImageKit': imageKit, '@kit.AbilityKit': {}, '@kit.CryptoArchitectureKit': cryptokit,
     '../runtime/RunService': runModule, './McpAccess': access, './ToolValidation': validation,
     '../runtime/BackgroundGuard': { BackgroundGuard: { getInstance: () => ({ isRunning: () => false }) } },
     '../runtime/ExecutionCapsule': {}, '@kit.ConnectivityKit': { wifiManager: { getIpInfo: () => ({ ipAddress: 0 }) } }, '@kit.ArkUI': {}, '@kit.BasicServicesKit': {},
@@ -228,6 +228,17 @@ class ScheduleToolsAdapter {
     '../script/ScriptInputs': inputModule, './ScreenOcr': {}, './ScreenMatch': {}, './AutomationTools': {}, './McpProtocol': protocol,
     './ScheduleTools': {ScheduleTools:ScheduleToolsAdapter} });
   const mcp = new McpServer(device, ctx); mcp.setToken('123456');
+  const newCode = await mcp.newPairingCode();
+  assert.match(newCode, /^[1-9][0-9]{5}$/);
+  assert.notEqual(newCode, mcp.tokenCode());
+  assert(!mcp.indexHtml().includes(mcp.tokenCode()));
+  const definitions = JSON.parse(await mcp.toolsListJson());
+  assert.equal(new Set(definitions.map(t => t.name)).size, definitions.length);
+  for (const name of ['hilog', 'screenshot']) {
+    assert.equal(definitions.find(t => t.name === name).annotations.readOnlyHint, false);
+  }
+  assert.equal(definitions.find(t => t.name === 'get_ui_tree').annotations.readOnlyHint, true);
+  assert.deepEqual(JSON.parse(mcp.toolsJsonForLlm()).map(t => t.function.name), definitions.map(t => t.name));
   const managementFailure = await runs.runAndWait(request(), async (_request, control) => {
     control.markDispatched(); control.recordEffect('confirmed');
     const failedHelp = await mcp.callToolPublic('get_tool_help', args({name:'missing-tool'}), () => false, control);

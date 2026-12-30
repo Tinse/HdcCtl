@@ -48,3 +48,7 @@ node_modules/
 /entry/src/main/cpp/agent/python/vendor/
 /entry/src/main/cpp/agent/python/libs/
 /entry/src/main/resources/rawfile/agent_python/python313.zip
+
+# Local device handoff and temporary test harnesses
+/docs/qishui-handoff.md
+/runtime/dsh/.test-*/

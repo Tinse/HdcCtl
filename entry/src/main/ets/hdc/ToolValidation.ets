@@ -1,7 +1,14 @@
 import { JsonVal, JsonParser, JT_ARR, JT_OBJ, JT_NUM, JT_STR, JT_BOOL } from './Json';
 
+// Only the static registry supplies schemas. Never retain request arguments.
+const schemaCache: Map<string, JsonVal> = new Map<string, JsonVal>();
+
 export function validateToolArguments(schemaText: string, args: JsonVal | null): void {
-  const schema: JsonVal = new JsonParser().parse(schemaText);
+  let schema: JsonVal | undefined = schemaCache.get(schemaText);
+  if (schema === undefined) {
+    schema = new JsonParser().parse(schemaText);
+    if (schemaCache.size < 128) { schemaCache.set(schemaText, schema); }
+  }
   const value: JsonVal = args === null ? new JsonParser().parse('{}') : args;
   validate(schema, value, 'arguments');
 }
@@ -48,17 +55,4 @@ function validate(schema: JsonVal, value: JsonVal, path: string): void {
       if (additional !== null && !additional.bool) { throw new Error('INVALID_ARGUMENT: 未知参数 ' + path + '.' + entry[0]); }
     } else { validate(child, entry[1], path + '.' + entry[0]); }
   }
-}
-
-export function jsonValueText(value: JsonVal): string {
-  if (value.type === JT_OBJ) {
-    const parts: string[] = [];
-    for (const entry of value.obj.entries()) { parts.push(JSON.stringify(entry[0]) + ':' + jsonValueText(entry[1])); }
-    return '{' + parts.join(',') + '}';
-  }
-  if (value.type === JT_ARR) { return '[' + value.arr.map((item: JsonVal): string => jsonValueText(item)).join(',') + ']'; }
-  if (value.type === JT_STR) { return JSON.stringify(value.str); }
-  if (value.type === JT_NUM) { return String(value.num); }
-  if (value.type === JT_BOOL) { return value.bool ? 'true' : 'false'; }
-  return 'null';
 }

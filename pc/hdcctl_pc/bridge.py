@@ -1,11 +1,10 @@
 import hashlib
 import threading
 import time
+import weakref
 
-from .store import Store
+from .store import Store, TERMINAL
 from .transport import RemoteError, data
-
-TERMINAL = {'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted', 'needs_attention'}
 
 
 class Bridge:
@@ -13,7 +12,7 @@ class Bridge:
         self.phone = phone
         scope = hashlib.sha256((phone.endpoint + '\0' + phone.token).encode()).hexdigest()
         self.store = Store(path, scope)
-        self.locks, self.lock = {}, threading.Lock()
+        self.locks, self.lock = weakref.WeakValueDictionary(), threading.Lock()
         self.stop = threading.Event()
         self.catalog = []
 
@@ -82,25 +81,8 @@ class Bridge:
                         if not found:
                             raise ValueError('UNCONFIRMED_SUBMISSION: no matching phone run found; retained without replay')
                         self.store.patch(task_id, run_id=found['id'])
-                        return self._sync_found(task_id)
-                    execution = task['execution']
-                    if execution is None:
-                        execution = dict(task['original'])
-                        if 'script_id' in execution:
-                            script = self.invoke('get_script', {'id': execution['script_id'], **(
-                                {'revision': execution['revision']} if 'revision' in execution else {})})
-                            execution['revision'] = script['revision']
-                        execution['idempotency_key'] = 'pc-' + task_id
-                        self.store.patch(task_id, execution=execution, state='submitting')
-                    if self.store.blocked() and not allow_blocked:
-                        raise ValueError('PC_DISPATCH_PAUSED')
-                    # Reusing this exact request is safe only under HdcCtl's durable
-                    # per-principal idempotency contract. Generic tool calls never retry.
-                    run = self.invoke('execute_script', execution)
-                    run_id = run.get('id') or run.get('run_id')
-                    if not run_id:
-                        raise RemoteError('PHONE_MISSING_RUN_ID')
-                    self.store.patch(task_id, run_id=run_id)
+                    else:
+                        self._submit(task, allow_blocked)
                     task = self.store.get(task_id)
                 if task['cancel_requested'] and task['state'] not in TERMINAL:
                     self.invoke('cancel_run', {'run_id': task['run_id']})
@@ -112,10 +94,10 @@ class Bridge:
                 for _ in range(5):
                     events = self.invoke('read_run_events', {'run_id': task['run_id'], 'after': task['cursor'], 'limit': 200})
                     if isinstance(events, dict):
-                        events = events.get('events', [])
-                    events = sorted(events, key=lambda e: e['sequence'])
-                    self.store.append_events(task_id, self.redact(events))
-                    cursor = self.store.get(task_id)['cursor']
+                        events = events.get('events')
+                    if not isinstance(events, list):
+                        raise RemoteError('PHONE_INVALID_EVENTS')
+                    cursor = self.store.append_events(task_id, self.redact(events))
                     if len(events) < 200:
                         events_complete = True
                         break
@@ -134,7 +116,11 @@ class Bridge:
         before = 0
         for _ in range(20):
             runs = self.invoke('list_runs', {'limit': 100, 'before': before})
+            if not isinstance(runs, list):
+                raise RemoteError('PHONE_INVALID_RUN_LIST')
             for run in runs:
+                if not isinstance(run, dict) or not isinstance(run.get('request', {}), dict):
+                    raise RemoteError('PHONE_INVALID_RUN_LIST')
                 if run.get('request', {}).get('idempotencyKey') == 'pc-' + task['id']:
                     return run
             if len(runs) < 100:
@@ -145,16 +131,24 @@ class Bridge:
             before = cursor
         return None
 
-    def _sync_found(self, task_id):
-        task = self.store.get(task_id)
-        if task['cancel_requested']:
-            self.invoke('cancel_run', {'run_id': task['run_id']})
-        run = self.invoke('get_run', {'run_id': task['run_id']})
-        if isinstance(run.get('result'), dict):
-            run['result'].pop('imageB64', None)
-        self.store.patch(task_id, state=run['state'], connection='online', snapshot=self.redact(run), error='')
-        # The regular monitor drains events now that the durable run id is known.
-        return self.view(self.store.get(task_id))
+    def _submit(self, task, allow_blocked):
+        task_id, execution = task['id'], task['execution']
+        if execution is None:
+            execution = dict(task['original'])
+            if 'script_id' in execution:
+                script = self.invoke('get_script', {'id': execution['script_id'], **(
+                    {'revision': execution['revision']} if 'revision' in execution else {})})
+                execution['revision'] = script['revision']
+            execution['idempotency_key'] = 'pc-' + task_id
+            self.store.patch(task_id, execution=execution, state='submitting')
+        if not allow_blocked and (self.store.blocked() or self.store.get(task_id)['cancel_requested']):
+            raise ValueError('PC_DISPATCH_PAUSED')
+        # The persisted execution and key are reused only for this specific
+        # idempotent operation. Generic phone calls never retry.
+        run = self.invoke('execute_script', execution)
+        if not isinstance(run, dict) or not (run.get('id') or run.get('run_id')):
+            raise RemoteError('PHONE_MISSING_RUN_ID')
+        self.store.patch(task_id, run_id=run.get('id') or run['run_id'])
 
     def cancel(self, task_id):
         # Persist promptly even when a sync request is waiting on the phone.
@@ -170,18 +164,19 @@ class Bridge:
         return self.view(self.store.get(task_id))
 
     def monitor(self):
-        failures, due = {}, {}
+        schedule = {}
         while not self.stop.wait(.5):
-            for task in self.store.monitored():
+            pending = self.store.monitored_ids()
+            schedule = {key: schedule[key] for key in pending if key in schedule}
+            for task_id in pending:
                 if self.stop.is_set():
                     return
-                # An unacknowledged submission is resumed only by explicit pc_sync.
-                if (not task['run_id'] and task['execution'] is not None) or (task['state'] in TERMINAL and task['events_complete']) or time.monotonic() < due.get(task['id'], 0):
+                failures, due = schedule.get(task_id, (0, 0))
+                if time.monotonic() < due:
                     continue
-                result = self.sync(task['id'])
-                count = failures.get(task['id'], 0) + 1 if result['connection'] != 'online' else 0
-                failures[task['id']] = count
-                due[task['id']] = time.monotonic() + min(30, 2 ** min(count + 1, 5))
+                result = self.sync(task_id)
+                failures = min(5, failures + 1) if result['connection'] != 'online' else 0
+                schedule[task_id] = failures, time.monotonic() + min(30, 2 ** (failures + 1))
 
     def start_monitor(self):
         worker = threading.Thread(target=self.monitor, daemon=True, name='phone-monitor')

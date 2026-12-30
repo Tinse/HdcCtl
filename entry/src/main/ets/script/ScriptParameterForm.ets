@@ -1,4 +1,4 @@
-import { JsonVal, JT_OBJ, JT_STR, JT_BOOL, JT_ARR } from '../hdc/Json';
+import { JsonVal, JT_STR } from '../hdc/Json';
 import { parseScriptJson, scriptJson } from './ScriptInputs';
 
 class ParameterField {

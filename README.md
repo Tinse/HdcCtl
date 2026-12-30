@@ -2,7 +2,7 @@
 
 PC Agent 模式提供独立的 [PC Bridge 与手机协作台](docs/pc-agent.md)：支持任意 MCP Agent、本机聊天与历史、连续截图预览、手动接管、脚本库和可中断的模型循环。入口为 `pc/hdcctl-pc.py`，无需第三方 Python 依赖。配置手机连接后运行 `python pc/hdcctl-pc.py console --open`。[交互设计](docs/pc-interactive-design.md)与[验证记录](docs/pc-agent-verification.md)说明职责、恢复语义和当前验证范围。
 
-**2.0.0 Preview 3** 支持 PC Agent 与手机协作。请先阅读[接入指南](START-HERE.md)。手机端支持 UI 树原始属性与分页、截图按哈希去重和 OCR 超时处理。已在 HarmonyOS 7 真机进行基本验证，长时间后台运行仍需进一步测试。早期版本的设计与验收范围见 [v2 实施审查](docs/v2-implementation-review.md)。
+主分支包含 Preview 3 之后的[代码审查与性能优化](docs/code-review-optimization.md)，支持 PC Agent 与手机协作。请先阅读[接入指南](START-HERE.md)。手机端支持 UI 树原始属性与分页、截图按哈希去重和 OCR 超时处理。Preview 3 已在 HarmonyOS 7 真机完成基本验证。后续优化通过了本机构建和自动化回归，真机长时间后台运行仍需进一步测试。早期版本的设计与验收范围见 [v2 实施审查](docs/v2-implementation-review.md)。
 
 - [MCP v2 实际接口](docs/mcp-v2-api.md)：当前工具的参数、版本条件、运行和计划语义。
 - [产品与软件设计](docs/product-redesign.md)：目标方案；[原型](docs/product-redesign-prototype.html)使用虚构数据，功能是否交付以实施审查为准。

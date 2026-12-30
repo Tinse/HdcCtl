@@ -16,9 +16,7 @@ const json = compile(read('hdc/Json'));
 const inputs = compile(read('script/ScriptInputs'), { '../hdc/Json': json });
 const { scriptSdk } = compile(read('script/ScriptSdk'), { '../hdc/Json': json, './ScriptInputs': inputs });
 const { validateToolArguments } = compile(read('hdc/ToolValidation'), { './Json': json });
-const mcp = read('hdc/McpServer');
-const registrySource = mcp.slice(mcp.indexOf('export function jsonStr('), mcp.indexOf('class HttpReq'));
-const registry = compile(registrySource + '\nexport const sdkRegistry = TOOLS;').sdkRegistry;
+const registry = compile(read('hdc/McpRegistry')).TOOLS;
 const normalize = value => JSON.parse(JSON.stringify(value));
 
 function environment(parameters = '{}', scriptId = 'saved-script', runId = 'root-run') {

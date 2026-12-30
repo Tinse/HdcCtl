@@ -20,14 +20,9 @@ import { HdcClient, HdcState, errText } from '../hdc/HdcClient';
 import { Device, ForegroundApp, ScreenShot, UiNode } from '../hdc/Device';
 import { HdcAuth } from '../hdc/HdcAuth';
 import { McpServer } from '../hdc/McpServer';
-import { execScriptLine } from '../hdc/Script';
-import { JavaScriptRunner, JavaScriptResult, scriptShowsCapsule } from '../hdc/JavaScriptRunner';
+import { JavaScriptRunner, JavaScriptResult } from '../hdc/JavaScriptRunner';
 import { ScriptRecorder } from '../hdc/ScriptRecorder';
 import { NativeScheduleStorage } from '../hdc/NativeScheduleStorage';
-import { ScriptScheduleRepository } from '../hdc/ScriptScheduleRepository';
-import { ScheduledExecutor } from '../hdc/ScheduledExecutor';
-import { ScheduledDeviceRunner } from '../hdc/ScheduledDeviceRunner';
-import { SystemSchedule } from '../hdc/SystemSchedule';
 import { JT_ARR, JT_OBJ, JsonParser, JsonVal } from '../hdc/Json';
 
 const MAX_LOG: number = 400;
@@ -116,20 +111,13 @@ struct Index {
   @State mcpStats: string = '';
   @State mcpCalls: string[] = [];
   @State mcpToolCount: number = 0;
-  @State mcpTools: string[] = [];
   private ctx: common.UIAbilityContext | null = null;
   private client: HdcClient = new HdcClient();
   private dev: Device = new Device(this.client);
   private mcp: McpServer | null = null;
   private jsRunner: JavaScriptRunner = new JavaScriptRunner();
   private recorder: ScriptRecorder = new ScriptRecorder();
-  private scheduleRepository: ScriptScheduleRepository | null = null;
-  private scheduleExecutor: ScheduledExecutor | null = null;
-  private scheduledDeviceRunner: ScheduledDeviceRunner | null = null;
-  private systemSchedule: SystemSchedule | null = null;
   private recordingEpoch: number = 0;
-  private jsRequestSerial: number = 0;
-  private stopFlag: boolean = false;
   private downX: number = 0;
   private downY: number = 0;
   private downT: number = 0;
@@ -166,6 +154,7 @@ struct Index {
       services.onBreakpoint = (snapshot: string): void => { this.debugSnapshot = snapshot; this.debugPaused = !!snapshot; };
       await services.initialize();
       this.mcpCode = this.mcp.tokenCode();
+      if (!this.mcpCode) { this.log('兼容配对码未启用，请在 MCP 页重新生成或使用独立客户端授权'); }
       this.chatService = ChatService.get(this.ctx, this.mcp);
       await this.chatService.initialize();
       this.connected = this.client.isReady();
@@ -531,10 +520,6 @@ struct Index {
     } catch (error) { this.getUIContext().getPromptAction().showToast({ message: errText(error) }); }
   }
 
-  private genCode(): string {
-    return Math.floor(Math.random() * 900000 + 100000).toString();
-  }
-
   private refreshMcpState(): void {
     if (this.mcp === null) {
       return;
@@ -545,33 +530,27 @@ struct Index {
       (this.mcp.running ? (' · ' + BackgroundGuard.getInstance().statusText()) : '');
     this.mcpCalls = this.mcp.lastCalls.slice();
     this.mcpToolCount = this.mcp.toolCount();
-    this.mcpTools = this.mcp.toolSummaries();
   }
 
-  private async ensureHdcConnected(): Promise<boolean> {
-    if (this.client.isReady()) {
-      return true;
-    }
-    await this.connect();
-    return this.client.isReady();
-  }
+  private regeneratingCode: boolean = false;
 
-  mcpRegenCode(): void {
-    if (this.mcp === null) {
-      return;
-    }
-    this.mcpCode = this.genCode();
-    this.mcp.setToken(this.mcpCode);
+  private async mcpRegenCode(): Promise<void> {
+    const server: McpServer | null = this.mcp;
+    if (server === null || this.ctx === null || this.regeneratingCode) { return; }
+    this.regeneratingCode = true;
     try {
-      if (this.ctx !== null) {
-        const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
-        p.putSync('mcpCode', this.mcpCode);
-        p.flush();
-      }
+      const p: preferences.Preferences = preferences.getPreferencesSync(this.ctx, { name: 'hdcctl' });
+      const code: string = await server.newPairingCode();
+      p.putSync('mcpCode', code);
+      await p.flush();
+      server.setToken(code);
+      this.mcpCode = code;
+      this.log('兼容配对码已更新，旧配置已失效');
     } catch (e) {
-      this.log('MCP 配对码保存失败: ' + errText(e));
+      this.log('MCP 配对码更新失败: ' + errText(e));
+    } finally {
+      this.regeneratingCode = false;
     }
-    this.log('兼容配对码已更新，旧配置已失效');
   }
 
   private mcpPort(): number {
@@ -995,7 +974,7 @@ struct Index {
               .copyOption(CopyOptions.LocalDevice)
             Row({ space: 8 }) {
               Text('兼容配对码').fontSize(12).fontColor($r('app.color.v2_muted'))
-              Text(this.mcpCode).fontSize(22).fontColor($r('app.color.v2_warning')).fontFamily('monospace').fontWeight(FontWeight.Bold)
+              Text(this.mcpCode || '未启用').fontSize(22).fontColor($r('app.color.v2_warning')).fontFamily('monospace').fontWeight(FontWeight.Bold)
                 .letterSpacing(2)
               Blank()
               this.Btn('重新生成', () => {
@@ -1081,7 +1060,7 @@ struct Index {
           Blank()
           Text(this.showTools ? '收起 −' : '展开 +').fontSize(13).fontColor($r('app.color.v2_accent'))
         }.width('100%').padding({ top: 20, bottom: 16 }).onClick(() => { this.showTools = !this.showTools; })
-        if (this.showTools && this.mcp !== null) { McpToolCatalog({ server: this.mcp }) }
+        if (this.showTools && this.mcp !== null) { McpToolCatalog() }
       }
       .padding(20)
       .width('100%')

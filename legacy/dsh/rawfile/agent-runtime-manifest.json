@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "runtimeVersion": "1.0.0",
+  "dshVersion": "0.2.3-alpha.4",
+  "archiveSha256": "570319e296dbd1424f6e3d25dc4c97f3496bcc165a239d45e98235d71a4b9c8b",
+  "lockSha256": "ce01159cea401a1c17d2e1b77686844cbeb3b5bb26fffc13db558b04a3376e2c",
+  "bridgeSha256": "489867f7604a8af394b93abde793731834a344f9986d86eee7de5bbf57b6d49a",
+  "licensesSha256": "cf49528e977926dd8b6cb84c88fa9cc01514dc6815470a9f6fc05439bda020f1",
+  "noticesSha256": "256184000881db8d15b758e4c2f6915ed82e629a627403a6b7eaeb76eb3afcd3",
+  "files": 41664,
+  "uncompressedBytes": 406645400,
+  "compressedBytes": 115892733,
+  "nodeEngine": "^24.22.3 || >=26.13.1",
+  "compatibilityReplacements": [
+    "node-addon-require-builtin/lib/index.js: explicit exposed Node internals",
+    "@deepseek-ai/node-addon-system/lib/flock.js: native POSIX lock bridge"
+  ]
+}

@@ -8,7 +8,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .agent import Agent, CompatibleModel
-from .server import result
 from .transport import RemoteError
 
 
@@ -49,9 +48,10 @@ class Dashboard:
                 expected = '127.0.0.1:' + str(owner.server.server_port)
                 if self.headers.get('Host') != expected:
                     return False
-                origin = self.headers.get('Origin')
-                return (origin is None or origin == 'http://' + expected) and hmac.compare_digest(
-                    self.headers.get('X-HdcCtl-Token', ''), owner.token)
+                origins = self.headers.get_all('Origin', [])
+                tokens = self.headers.get_all('X-HdcCtl-Token', [])
+                return (len(self.headers.get_all('Host', [])) == 1 and origins in ([], ['http://' + expected])
+                        and len(tokens) == 1 and tokens[0].isascii() and hmac.compare_digest(tokens[0], owner.token))
 
             def do_GET(self):
                 if self.headers.get('Host') != '127.0.0.1:' + str(owner.server.server_port):
@@ -83,12 +83,23 @@ class Dashboard:
 
             def do_POST(self):
                 if not self.authorized():
+                    self.close_connection = True
                     return self.respond(403, {'error': 'Console token required'})
+                lengths = self.headers.get_all('Content-Length', [])
+                if ('Transfer-Encoding' in self.headers or len(lengths) != 1 or len(lengths[0]) > 10
+                        or not lengths[0].isascii() or not lengths[0].isdecimal()):
+                    self.close_connection = True
+                    return self.respond(400, {'error': 'Expected a single Content-Length'})
+                size = int(lengths[0])
+                if not 1 <= size <= 1024 * 1024:
+                    self.close_connection = True
+                    return self.respond(413, {'error': 'Invalid body size'})
                 try:
-                    size = int(self.headers.get('Content-Length', '0'))
-                    if size < 1 or size > 1024 * 1024:
-                        return self.respond(413, {'error': 'Invalid body size'})
-                    args = json.loads(self.rfile.read(size))
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        self.close_connection = True
+                        return self.respond(400, {'error': 'Incomplete request'})
+                    args = json.loads(raw)
                     if not isinstance(args, dict):
                         raise ValueError('Expected JSON object')
                     if self.path == '/api/tool':

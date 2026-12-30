@@ -1,6 +1,5 @@
 import { util } from '@kit.ArkTS';
-import { JsonParser, JsonVal, JT_OBJ, JT_STR, JT_NUM } from './Json';
-import { jsonValueText } from './ToolValidation';
+import { JsonParser, JsonVal, JT_OBJ, JT_STR, JT_NUM, jsonValueText } from './Json';
 
 export const MODERN_MCP_VERSION: string = '2026-07-28';
 export const MCP_VERSIONS: string[] = [MODERN_MCP_VERSION, '2025-06-18', '2025-03-26', '2024-11-05'];

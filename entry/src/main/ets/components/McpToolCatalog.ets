@@ -1,7 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
-import { McpServer, jsonStr } from '../hdc/McpServer';
-import { JsonParser, JsonVal, JT_ARR, JT_OBJ, JT_NUM } from '../hdc/Json';
-import { jsonValueText } from '../hdc/ToolValidation';
+import { TOOLS } from '../hdc/McpRegistry';
+import { JsonParser, JsonVal, JT_ARR, JT_OBJ, JT_NUM, jsonValueText } from '../hdc/Json';
 
 class CatalogTool {
   name: string = '';
@@ -26,7 +25,7 @@ function sampleValue(schema: JsonVal, depth: number = 0): string {
     if (properties !== null && required !== null && required.type === JT_ARR) {
       for (const key of required.arr) {
         const child: JsonVal | null = properties.get(key.str);
-        if (child !== null) { fields.push(jsonStr(key.str) + ':' + sampleValue(child, depth + 1)); }
+        if (child !== null) { fields.push(JSON.stringify(key.str) + ':' + sampleValue(child, depth + 1)); }
       }
     }
     return '{' + fields.join(',') + '}';
@@ -44,7 +43,7 @@ function sampleValue(schema: JsonVal, depth: number = 0): string {
     const minimum: JsonVal | null = schema.get('minimum');
     return minimum !== null && minimum.type === JT_NUM ? String(type === 'integer' ? Math.ceil(minimum.num) : minimum.num) : '0';
   }
-  if (type === 'string') { return jsonStr('请填写'); }
+  if (type === 'string') { return JSON.stringify('请填写'); }
   return 'null';
 }
 
@@ -53,7 +52,6 @@ function formatJson(text: string): string { return JSON.stringify(JSON.parse(tex
 /** Read-only catalog backed by the same definitions advertised to AI and MCP. */
 @Component
 export struct McpToolCatalog {
-  server: McpServer | null = null;
   @State private tools: CatalogTool[] = [];
   @State private query: string = '';
   @State private selected: string = '';
@@ -62,24 +60,20 @@ export struct McpToolCatalog {
   aboutToAppear(): void { this.refresh(); }
 
   private refresh(): void {
-    if (this.server === null) { this.feedback = '工具服务尚未就绪'; return; }
     try {
       const parser: JsonParser = new JsonParser();
-      const definitions: JsonVal = parser.parse(this.server.toolsJsonForLlm());
-      if (!parser.valid() || definitions.type !== JT_ARR) { throw new Error('工具目录格式无效'); }
       const entries: CatalogTool[] = [];
-      for (const definition of definitions.arr) {
-        const fn: JsonVal | null = definition.get('function');
-        if (fn === null || fn.type !== JT_OBJ) { continue; }
-        const parameters: JsonVal | null = fn.get('parameters');
-        if (parameters === null || parameters.type !== JT_OBJ || fn.getStr('name').length === 0) { continue; }
+      for (const definition of TOOLS) {
+        const parameters: JsonVal = parser.parse(definition.schema);
+        if (!parser.valid() || parameters.type !== JT_OBJ) { throw new Error('工具参数格式无效 ' + definition.name); }
         const entry: CatalogTool = new CatalogTool();
-        entry.name = fn.getStr('name'); entry.description = fn.getStr('description');
-        entry.schema = formatJson(jsonValueText(parameters));
+        entry.name = definition.name;
+        entry.description = definition.group + ' · ' + definition.desc;
+        entry.schema = formatJson(definition.schema);
         const required: JsonVal | null = parameters.get('required');
         entry.required = required !== null && required.type === JT_ARR ? required.arr.map((key: JsonVal): string => key.str).join('、') : '';
         entry.example = formatJson('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":' +
-          jsonStr(entry.name) + ',"arguments":' + sampleValue(parameters) + '}}');
+          JSON.stringify(entry.name) + ',"arguments":' + sampleValue(parameters) + '}}');
         entries.push(entry);
       }
       this.tools = entries; this.feedback = '';
